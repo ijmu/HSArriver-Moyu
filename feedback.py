@@ -61,7 +61,7 @@ MAX_RECO_NAME_LEN = 24
 # 只有真正在回合内才自动截图（阶段标签来自 web_ui 的阶段监测）：
 #   * 我方出牌 / 对手回合：对局进行中，截图有排查价值；
 #   * 大厅、匹配、换牌、结算：只记录错误文本，不截图。
-# 换牌阶段（"换牌"）按用户 2026-10-23 口径不算“回合内”。
+# 换牌连续失败只能归档本次 OCR 已裁好的区域，不能调用客户区截图 provider。
 CAPTURE_PHASES = ("我方出牌", "对手回合")
 CAPTURE_SKIPPED_NOT_IN_TURN = "not_in_turn"
 # 错误报告文件名（zip 内）。
@@ -77,6 +77,7 @@ _STATE = {
     "stamp": None,
     "started_at": None,
     "streak_code": None,
+    "streak_context": None,
     "streak": 0,
     "streak_captured": False,
     "last_capture_at": 0.0,
@@ -90,6 +91,7 @@ _QUEUE: "list" = []
 _QUEUE_CV = threading.Condition(_LOCK)
 _WORKER: Optional[threading.Thread] = None
 _STOP = threading.Event()
+_BUSY = False
 
 
 # ---------------------------------------------------------------- 配置读取
@@ -138,11 +140,13 @@ def reset(session_stamp: Optional[str] = None, now: Optional[float] = None) -> s
         _SHOTS.clear()
         _ARCHIVES.clear()
         _QUEUE.clear()
+        _STAGED_CAPTURE.update(marker="", image=None)
         _STATE.update(
             {
                 "stamp": session_stamp or _default_stamp(now),
                 "started_at": time.time() if now is None else float(now),
                 "streak_code": None,
+                "streak_context": None,
                 "streak": 0,
                 "streak_captured": False,
                 "last_capture_at": 0.0,
@@ -199,6 +203,7 @@ def _ensure_worker() -> None:
 
 
 def _worker_loop() -> None:  # pragma: no cover - 线程体
+    global _BUSY
     while not _STOP.is_set():
         with _QUEUE_CV:
             while not _QUEUE and not _STOP.is_set():
@@ -206,24 +211,49 @@ def _worker_loop() -> None:  # pragma: no cover - 线程体
             if _STOP.is_set() and not _QUEUE:
                 return
             job = _QUEUE.pop(0) if _QUEUE else None
+            _BUSY = job is not None
         if job is not None:
-            _run_capture(*job)
+            try:
+                _run_capture(*job)
+            finally:
+                with _QUEUE_CV:
+                    _BUSY = False
+                    _QUEUE_CV.notify_all()
 
 
 def wait_idle(timeout: float = 3.0) -> bool:
     """等后台截图队列清空（测试/导出前调用）。返回是否已清空。"""
-    deadline = time.time() + max(0.0, timeout)
-    while time.time() < deadline:
-        with _LOCK:
-            empty = not _QUEUE
-        if empty:
-            return True
-        time.sleep(0.02)
-    with _LOCK:
-        return not _QUEUE
+    with _QUEUE_CV:
+        return _QUEUE_CV.wait_for(lambda: not _QUEUE and not _BUSY, timeout)
 
 
 # ---------------------------------------------------------------- 事件
+_STAGED_CAPTURE = {"marker": "", "image": None}
+
+
+def stage_capture(image, marker: str = "") -> None:
+    """为紧随其后的一条日志事件预存截图（如结算失败时的客户区画面）。
+
+    与 ``note_event`` 配合使用：匹配到 ``marker`` 的那条事件会消费这张图，
+    不额外生成错误记录，也不依赖截图线程重新抓屏。
+    """
+    if image is None:
+        return
+    with _LOCK:
+        _STAGED_CAPTURE["marker"] = str(marker or "")
+        _STAGED_CAPTURE["image"] = image
+
+
+def _take_staged_capture(text: str):
+    """取出与本条事件匹配的预存截图；调用方必须持有 ``_LOCK``。"""
+    image = _STAGED_CAPTURE.get("image")
+    marker = _STAGED_CAPTURE.get("marker") or ""
+    if image is not None and (not marker or marker in str(text or "")):
+        _STAGED_CAPTURE["image"] = None
+        return image
+    return None
+
+
 def _capture_allowed(ctx: Optional[dict]) -> bool:
     """当前阶段是否允许自动截图（只在回合内）。
 
@@ -234,8 +264,48 @@ def _capture_allowed(ctx: Optional[dict]) -> bool:
     return phase in CAPTURE_PHASES
 
 
+def note_mulligan_attempt(code, *, reader=None, confirm_roi=None, now=None):
+    """在日志去重前记录实际尝试，不为诊断重新截图。"""
+    try:
+        if not code or code in ("confirmed", "stopped", "mulligan_stage_changed"):
+            mark_success()
+            return None
+        if code == "uncertain" or code.startswith("uncertain:"):
+            mark_success()
+            return note_event({"kind": "error", "code": code, "text": code},
+                              {"phase": "换牌"}, now)
+        confirm = code.split(":")[-1] in (
+            "confirm_absent", "confirm_unknown", "confirm_still_there", "confirm_button_absent"
+        )
+        info = {"kind": "retry", "code": code, "reason": code,
+                "region": "confirm" if confirm else "recommendation"}
+        if confirm:
+            roi = confirm_roi
+        else:
+            roi = getattr(reader, "last_roi", None)
+            info["ocr"] = getattr(reader, "last_diagnostics", None)
+        return note_event(info, {"phase": "换牌"}, now, _roi=roi)
+    finally:
+        if reader is not None and hasattr(reader, "clear_diagnostics"):
+            reader.clear_diagnostics()
+
+
+def _roi_writer(roi):
+    """异步保存时持有独立的裁图，不保留源帧。"""
+    pixels = roi.copy()
+
+    def save(dest, name):
+        import cv2
+        ok, encoded = cv2.imencode(".png", pixels)
+        if ok:
+            path = dest / f"{name}.png"
+            path.write_bytes(encoded.tobytes())
+            return path
+    return save
+
+
 def note_event(
-    info: dict, ctx: Optional[dict] = None, now: Optional[float] = None
+    info: dict, ctx: Optional[dict] = None, now: Optional[float] = None, *, _roi=None
 ) -> Optional[dict]:
     """登记一条重试/报错事件，必要时自动截图。
 
@@ -246,7 +316,11 @@ def note_event(
     settings = _settings()
     now = time.time() if now is None else float(now)
     ctx = ctx or {}
-    capture_allowed = _capture_allowed(ctx)
+    phase = ctx.get("phase") or ""
+    if phase in ("换牌", "匹配", "未对局", "对局结束", "大厅", "结算"):
+        ctx = {"phase": phase}
+    region = info.get("region") if phase == "换牌" else None
+    capture_allowed = _capture_allowed(ctx) or (region is not None and _roi is not None)
     kind = str(info.get("kind") or "")
     if kind not in ("retry", "error", "warn"):
         return None
@@ -255,17 +329,22 @@ def note_event(
         if not settings.get("enabled", True):
             return None
         _ensure_session()
+        # FSM 的逐次上报与随后供人阅读的去重日志只算一次。
+        if info.get("mulligan_log") and _STATE["streak_context"] == ("换牌", None, None):
+            return None
         is_error = kind in ("error", "warn")
         if is_error:
-            code = ""
-            detail = info.get("text") or ""
+            code = info.get("code") or info.get("reason") or ""
+            detail = info.get("text") or code
             capture = bool(settings.get("capture_on_error", True))
             streak_at = 0
             should_record = True  # 报错一律记进反馈报告
         else:
-            code = info.get("reason") or ""
-            detail = code
-            if code != _STATE["streak_code"]:
+            code = info.get("code") or info.get("reason") or ""
+            detail = info.get("text") or info.get("reason") or code
+            context = (phase, ctx.get("turn"), ctx.get("instruction"))
+            if code != _STATE["streak_code"] or context != _STATE["streak_context"]:
+                _STATE["streak_context"] = context
                 _STATE["streak_code"] = code
                 _STATE["streak"] = 1
                 _STATE["streak_captured"] = False
@@ -281,6 +360,13 @@ def note_event(
             should_record = capture
         if not should_record:
             return None
+        staged = _take_staged_capture(f"{code} {detail}")
+        if staged is not None:
+            _roi = staged
+            capture_allowed = True
+            # 非换牌阶段默认没有 region，会走全局截图器；显式标上 region
+            # 让 _maybe_capture 使用这张预存图（结算失败时就是它）。
+            region = info.get("region") or "post_game"
         if not capture_allowed:
             capture = False
 
@@ -300,12 +386,18 @@ def note_event(
             "capture_skipped": (None if capture_allowed
                                 else CAPTURE_SKIPPED_NOT_IN_TURN),
         }
+        if region:
+            incident["region"] = region
+            if _roi is None:
+                incident["capture_skipped"] = "roi_unavailable"
+        if info.get("ocr"):
+            incident["ocr"] = info["ocr"]
         _INCIDENTS.append(incident)
 
         # 立刻落盘：每个错误一个文件夹（截图 + 错误.txt + 错误.json），攒着不丢。
         created = _write_archive(incident, settings)
         if capture and created:
-            _maybe_capture(incident, settings, now, force=is_error)
+            _maybe_capture(incident, settings, now, force=is_error, roi=_roi)
     return incident
 
 
@@ -320,7 +412,17 @@ def _write_archive(incident: dict, settings: dict) -> bool:
         return False
     folder = _archive_dir() / _archive_folder_name(incident)
     try:
-        folder.mkdir(parents=True, exist_ok=True)
+        # 同秒重启可能复用时间戳，禁止把旧目录中的图片归到新事件。
+        base = folder.name
+        suffix = 1
+        while True:
+            try:
+                folder.mkdir(parents=True, exist_ok=False)
+                break
+            except FileExistsError:
+                suffix += 1
+                folder = folder.with_name(f"{base}-{suffix}")
+        incident["folder"] = folder.name
         (folder / ERROR_JSON_NAME).write_text(
             json.dumps(incident, ensure_ascii=False, indent=2), encoding="utf-8"
         )
@@ -328,27 +430,33 @@ def _write_archive(incident: dict, settings: dict) -> bool:
             _incident_text(incident), encoding="utf-8"
         )
     except Exception:
+        incident["folder"] = None
         return False
-    incident["folder"] = folder.name
     _ARCHIVES.append(folder.name)
     return True
 
 
 def _maybe_capture(
-    incident: dict, settings: dict, now: float, force: bool = False
+    incident: dict, settings: dict, now: float, force: bool = False, roi=None
 ) -> None:
     """满足节流/上限就调度一次截图（持锁调用）。
 
     ``force=True``（报错）时**跳过时间节流**——出错一定要留图；上限
     ``max_shots_per_run`` 仍作磁盘兜底。
     """
-    provider = _STATE.get("provider")
+    if incident.get("region"):
+        if roi is None:
+            return
+        provider = _roi_writer(roi)
+    else:
+        provider = _STATE.get("provider")
     if provider is None:
         return
     throttle = float(settings.get("throttle_seconds", 10.0) or 0.0)
     if (
         not force
         and throttle
+        and _STATE.get("last_capture_at")
         and (now - float(_STATE.get("last_capture_at") or 0.0)) < throttle
     ):
         return
@@ -387,6 +495,8 @@ def _run_capture(incident, dest, name, provider) -> None:
         rel = f"{folder}/{Path(rel).name}" if folder else Path(rel).name
     added = False
     with _LOCK:
+        if not any(item is incident for item in _INCIDENTS):
+            return
         if rel not in incident["screenshots"]:
             incident["screenshots"].append(rel)
             _SHOTS.append(rel)
@@ -458,10 +568,12 @@ def _incident_text(incident: dict) -> str:
     out.append(f"回合    {where}")
     if incident.get("type") == "retry":
         out.append(f"类型    重试 ×{incident.get('retries', 0)}")
-        if incident.get("code"):
-            out.append(f"诊断    {incident['code']}")
     else:
         out.append("类型    报错")
+    if incident.get("code"):
+        out.append(f"诊断    {incident['code']}")
+    if incident.get("ocr"):
+        out.append("OCR     " + json.dumps(incident["ocr"], ensure_ascii=False))
     if incident.get("instruction"):
         out.append(f"推荐    {incident['instruction']}")
     for raw in incident.get("raw") or []:
@@ -481,6 +593,7 @@ def mark_success() -> None:
     """一条链路成功（执行完成）后调用：重置连续重试计数。"""
     with _LOCK:
         _STATE["streak_code"] = None
+        _STATE["streak_context"] = None
         _STATE["streak"] = 0
         _STATE["streak_captured"] = False
 
@@ -551,8 +664,10 @@ def build_report_text(items, meta: Optional[dict] = None) -> str:
         if item.get("phase"):
             where += f"（{item['phase']}）"
         out.append(f"  回合    {where}")
-        if item["type"] == "retry":
+        if item.get("code"):
             out.append(f"  诊断    {item['code']}")
+        if item.get("ocr"):
+            out.append("  OCR     " + json.dumps(item["ocr"], ensure_ascii=False))
         if item.get("instruction"):
             out.append(f"  推荐    {item['instruction']}")
         for raw in item.get("raw") or []:
@@ -757,31 +872,16 @@ def export_bundle(
 
 
 def _collect_archive_files(run_stamp: str) -> list:
-    """收集**本次运行**的错误文件夹（``<运行标识>-*``）里的文件。
-
-    返回 ``[(绝对路径, zip 内路径)]``，zip 内统一放在 ``出错记录/<文件夹>/...``。
-    归档按天合并目录，所以必须用运行标识前缀筛出本次运行的那几份。
-    """
-    archive_dir = _archive_dir()
-    if not archive_dir.is_dir():
-        return []
-    out = []
-    try:
-        entries = sorted(archive_dir.iterdir())
-    except OSError:
-        return []
-    prefix = f"{run_stamp}-"
-    for folder in entries:
-        if not folder.is_dir() or not folder.name.startswith(prefix):
-            continue
-        try:
-            files = sorted(folder.iterdir())
-        except OSError:
-            continue
-        for item in files:
-            if item.is_file():
-                out.append((item, f"{ARCHIVE_SUBDIR}/{folder.name}/{item.name}"))
-    return out
+    """只打包这次运行确实归档的文件，忽略同名旧会话及无关图片。"""
+    with _LOCK:
+        if run_stamp != _run_stamp():
+            return []
+        archive_dir = _archive_dir()
+        files = [Path(folder) / name for folder in _ARCHIVES
+                 for name in (ERROR_JSON_NAME, ERROR_TEXT_NAME)]
+        files.extend(Path(shot) for shot in _SHOTS)
+    return [(archive_dir / path, f"{ARCHIVE_SUBDIR}/{path.as_posix()}")
+            for path in files if (archive_dir / path).is_file()]
 
 
 def shutdown() -> None:
@@ -797,6 +897,7 @@ def shutdown() -> None:
 __all__ = [
     "reset",
     "note_event",
+    "note_mulligan_attempt",
     "mark_success",
     "incidents",
     "status",

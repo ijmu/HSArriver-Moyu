@@ -102,19 +102,19 @@ class ReadRankRegionTests(unittest.TestCase):
 
     def test_reads_number_from_any_line_with_digits(self):
         cases = (
-            (lines(("传说 4321", 0.9)), 4321, True),
-            (lines(("继续", 0.9), ("88", 0.8)), 88, True),
-            # 全是文字（没数字）：没上传说
-            (lines(("钻石 III", 0.9)), None, False),
-            (None, None, False),             # OCR 不可用
+            (lines(("传说 4321", 0.9)), 4321, True, "传说 4321"),
+            (lines(("继续", 0.9), ("88", 0.8)), 88, True, "88"),
+            # 全是文字（没数字）：没上传说；raw 保留原文，便于诊断段位框位置
+            (lines(("钻石 III", 0.9)), None, False, "钻石 III"),
+            (None, None, False, None),       # OCR 不可用
         )
-        for ocr_lines, number, legend in cases:
+        for ocr_lines, number, legend, raw in cases:
             with self.subTest(number=number, legend=legend):
                 reading = self._read(ocr_lines)
 
                 self.assertEqual(number, reading["number"])
                 self.assertEqual(legend, reading["legend"])
-                self.assertEqual(number is None, reading["raw"] is None)
+                self.assertEqual(raw, reading["raw"])
 
     def test_strict_needs_a_line_that_is_only_the_number(self):
         """严格模式：整行只有数字才算（用于"必须拦住点击"的那次检测）。"""
@@ -278,17 +278,25 @@ class CheckRankStopTests(unittest.TestCase):
         self._saved = (FSM_action._rank_stop_triggered,
                        FSM_action._rank_stop_stop_reason,
                        FSM_action._rank_last_read,
-                       FSM_action._rank_last_phase)
+                       FSM_action._rank_last_phase,
+                       FSM_action._rank_unread_key,
+                       FSM_action._rank_unread_count,
+                       FSM_action._rank_unread_hint_shown)
         FSM_action._rank_stop_triggered = False
         FSM_action._rank_stop_stop_reason = None
         FSM_action._rank_last_read = None
         FSM_action._rank_last_phase = None
+        FSM_action._rank_unread_key = None
+        FSM_action._rank_unread_count = 0
+        FSM_action._rank_unread_hint_shown = False
         self.logs = []
         self.stop_requests = []
 
     def tearDown(self):
         (FSM_action._rank_stop_triggered, FSM_action._rank_stop_stop_reason,
-         FSM_action._rank_last_read, FSM_action._rank_last_phase) = self._saved
+         FSM_action._rank_last_read, FSM_action._rank_last_phase,
+         FSM_action._rank_unread_key, FSM_action._rank_unread_count,
+         FSM_action._rank_unread_hint_shown) = self._saved
 
     def _run(self, readings, cfg=None):
         """readings 用完后返回最后一个（模拟"屏幕一直是这样"）。"""
@@ -309,6 +317,25 @@ class CheckRankStopTests(unittest.TestCase):
             patch.object(FSM_action.time, "sleep"),
         ):
             return FSM_action._check_rank_stop()
+
+    def test_repeated_unreadable_rank_is_logged_once(self):
+        reading = {"number": None, "legend": False, "raw": None,
+                   "empty": False, "blank": False, "bright": 40}
+        self._run([reading])
+        self._run([reading])
+        warnings = [m for m in self.logs if "按「还没上传说」处理" in m]
+        self.assertEqual(1, len(warnings))
+        self.assertEqual(2, FSM_action._rank_unread_count)
+
+    def test_successful_read_resets_the_unread_counter(self):
+        miss = {"number": None, "legend": False, "raw": None,
+                "empty": False, "blank": False, "bright": 40}
+        hit = {"number": 500, "legend": True, "raw": "500"}
+        self._run([miss])
+        self._run([hit], cfg=make_config(mode="legend_number",
+                                         legend_number=100))
+        self.assertIsNone(FSM_action._rank_unread_key)
+        self.assertEqual(0, FSM_action._rank_unread_count)
 
     def test_hit_requests_stop_after_current_game(self):
         hit = self._run([{"number": 4321, "legend": True, "raw": "4321"}])
@@ -341,6 +368,9 @@ class CheckRankStopTests(unittest.TestCase):
             with self.subTest(readings=len(readings), mode=(cfg or {}).get("mode")):
                 self.stop_requests.clear()
                 self.logs.clear()
+                # 每个用例是独立场景，先清掉上一场景的去重状态。
+                FSM_action._rank_unread_key = None
+                FSM_action._rank_unread_count = 0
                 hit = self._run(readings, cfg)
 
                 self.assertFalse(hit)

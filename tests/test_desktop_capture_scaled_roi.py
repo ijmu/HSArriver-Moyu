@@ -15,7 +15,26 @@ import numpy as np
 
 from config import RecommendationConfig
 from display_mapping import DisplayMapping, box_to_screen
-from src.capture.desktop_capture import DesktopCapture
+from src.capture.desktop_capture import CaptureEnvironmentError, DesktopCapture
+
+
+class ProcessCheckTests(unittest.TestCase):
+    def test_missing_process_and_query_failure_are_distinct(self):
+        grab = mock.Mock()
+        window = mock.Mock()
+        capture = DesktopCapture(RecommendationConfig(), screen_grabber=grab, window_reader=window)
+        with mock.patch("psutil.process_iter") as processes:
+            for present, missing in (("HSAng.exe", "hearthstone.exe"),
+                                     ("Hearthstone.exe", "hsang.exe")):
+                processes.return_value = [mock.Mock(info={"name": present})]
+                with self.assertRaisesRegex(CaptureEnvironmentError, "required_process_missing:" + missing):
+                    capture.capture()
+            processes.side_effect = PermissionError("denied")
+            with self.assertRaisesRegex(CaptureEnvironmentError, "process_query_failed:PermissionError") as caught:
+                capture.capture()
+            self.assertIsInstance(caught.exception.__cause__, PermissionError)
+        window.assert_not_called()
+        grab.assert_not_called()
 
 
 def _panel_pixels(height: int, width: int) -> np.ndarray:

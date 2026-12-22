@@ -126,6 +126,22 @@ class RecommendationParser:
             slots = tuple(sorted({int(match.group(1)) for match in mulligans}))
             return self._build(ocr, turn_number, log_revision,
                                ActionKind.MULLIGAN, mulligan_slots=slots)
+        # 通用选择面板（「选择卡牌 / 恩佐斯的大军」）：面板是模态的，屏幕上
+        # 别的动作行多半是上一步的残留（线上实测：残留「操作N号位随从攻击」+
+        # 选择卡牌/恩佐斯的大军，适配层一直 attack_target_required，空转 60s）。
+        # 「打出/使用英雄技能/发射星舰」是“先执行动作、动作本身带抉择选项”的
+        # 正常形态，继续交给原分支；其余动作行一律让位给选项。
+        if any(line == "选择卡牌" for line in lines):
+            source_actions = [
+                line for line in action_lines
+                if self._play.fullmatch(line)
+                or line == "使用英雄技能"
+                or self._starship.fullmatch(line)
+            ]
+            if not action_lines or len(source_actions) != len(action_lines):
+                return self._build(
+                    ocr, turn_number, log_revision,
+                    ActionKind.CHOOSE_DISCOVER)
         if len(action_lines) != 1:
             raise RecommendationParseError("ambiguous_actions")
         primary = action_lines[0]

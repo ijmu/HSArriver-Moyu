@@ -28,6 +28,39 @@ class FixedConfidenceBackend:
 
 
 class OcrConfidenceThresholdTests(unittest.TestCase):
+    def test_rejection_preserves_text_scores_and_clears_previous_frame(self):
+        reader = StableRecommendationReader(
+            SimpleNamespace(min_ocr_confidence=.8, max_attempts=2, stable_frames=2,
+                            retry_interval_seconds=0), FixedConfidenceBackend(),
+            sleep=lambda _: None, required_headers=("打法参考A",))
+        roi = np.zeros((8, 12, 3), dtype=np.uint8)
+        with self.assertRaisesRegex(OcrRejectedError, "^recommendation_not_stable$") as caught:
+            reader.read(lambda: SimpleNamespace(frame_id="f"), lambda _: roi)
+        diagnostics = caught.exception.diagnostics
+        self.assertEqual(2, diagnostics["attempts"])
+        candidate = diagnostics["candidates"][0]
+        self.assertEqual("low_header_confidence", candidate["reason"])
+        self.assertEqual({"text": "保留全部卡牌", "confidence": .7}, candidate["lines"][1])
+        self.assertEqual("", candidate["normalized_text"])
+        np.testing.assert_array_equal(roi, reader.last_roi)
+        with self.assertRaises(StopIteration):
+            reader.read(lambda: next(iter(())), lambda _: roi)
+        self.assertIsNone(reader.last_roi)
+        self.assertEqual({}, reader.last_diagnostics)
+        self.assertTrue(diagnostics["candidates"])
+
+    def test_single_frame_cache_does_not_recrop_or_reuse_old_diagnostics(self):
+        reader = StableRecommendationReader(RecommendationConfig(), FixedConfidenceBackend())
+        frame = SimpleNamespace(frame_id="first", exact_hash="same")
+        reader.read_frame(frame, lambda _: np.zeros((8, 12, 3), dtype=np.uint8))
+        frame.frame_id = "second"
+        result = reader.read_frame(frame, lambda _: self.fail("unexpected crop"))
+        self.assertEqual("second", result.frame_id)
+        self.assertIsNone(reader.last_roi)
+        candidate, = reader.last_diagnostics["candidates"]
+        self.assertTrue(candidate["cached"])
+        self.assertEqual("second", candidate["frame_id"])
+
     def test_two_matching_recommendations_at_point_seven_are_accepted(self):
         frame_ids = iter(("frame-1", "frame-2", "frame-3"))
         reader = StableRecommendationReader(

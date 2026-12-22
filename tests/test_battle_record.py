@@ -67,6 +67,18 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual("error", br.classify("⚠️ 炉石已退出", "WARN")["kind"])
         self.assertEqual("warn", br.classify("[WARN] 注意", "WARN")["kind"])
 
+    def test_delay_is_not_a_retry_and_codes_survive_phase_change(self):
+        code = "CaptureEnvironmentError:required_process_missing:hsang.exe"
+        rows = ["[SYS] 回合 7 延时结束", "-----换牌阶段-----",
+                "[SYS] 换牌重试：延时 5s 后……", "[SYS] 换牌重试：延时结束",
+                "[ERROR] 换牌失败：" + code, "换牌推荐暂不可执行，继续重试：" + code]
+        block, = br.build_blocks([_rec(BASE + i, "SYS", row) for i, row in enumerate(rows)])
+        self.assertIsNone(block["turn"])
+        step = br.block_to_obj(block)["steps"][0]
+        self.assertEqual([code], step["error_codes"])
+        self.assertEqual([{"reason": code, "count": 1}], step["retry_reasons"])
+        self.assertIn("换牌失败", step["detail"])
+
     def test_plain_line_is_info(self):
         self.assertEqual("info", br.classify("随便一行")["kind"])
 

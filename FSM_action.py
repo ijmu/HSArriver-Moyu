@@ -38,8 +38,10 @@ from src.safety.restart_watchdog import default_watchdog
 
 FSM_state = ""
 time_begin = 0.0
+# 浮窗按 game_count - win_count 显示负场，只累计已确认的胜负。
 game_count = 0
 win_count = 0
+_last_scored_game = None
 concede_count = 0
 quitting_flag = False
 # 定时计划 / Web 控制台：置 True 表示“本局对战结束后停止自动化”。
@@ -56,12 +58,20 @@ manual_controller = ManualController(
 )
 auto_mulligan_flow = None
 recommendation_flow = None
+_ai_advisor_announced = False
 recommendation_config = None
 recommendation_capture = None
 mulligan_capture = None
+mulligan_wide_capture = None
+# 换牌建议常规区域读成空白后，是否已切到宽区域；同一次运行内记住，
+# 避免每局都先白读一次窄区域。ROI 被校准工具改动后自动复位。
+_mulligan_wide_mode = False
+_mulligan_wide_base = None
+_mulligan_wide_logged = False
 recommendation_parser = None
 recommendation_reader = None
 mulligan_reader = None
+_confirm_roi = None
 recommendation_validator = None
 active_game_generation = -1
 mulligan_delay_generation = None
@@ -70,6 +80,9 @@ last_automation_diagnostic = None
 _snapshot_cache_key = None
 _snapshot_cache = None
 _mulligan_diagnostic_key = None
+# 已经尝试过收尾但仍未认出「开始」按钮的对局世代。HandleErrorAction 见到
+# 同一个世代不再重回结算，而是停机上报告警。
+_post_game_failed_generation = None
 # 自动投降状态：连续低胜率检测 + 触发标记（每局重置）。
 _concede_streak = 0
 _concede_last_turn = None
@@ -107,6 +120,11 @@ OPPO_MINION_HOVER_PER_BATCH = 3
 #   _keep_score_count         : 控分模式已投降的局数（供页面显示"压了几局"）。
 _rank_stop_triggered = False
 _rank_stop_stop_reason = None
+# 段位读取失败的去重状态：同一原因只提示一次，之后每 20 局提醒一次。
+# 段位框没校准/角色还没上传说时，每局都打一遍完整警告只会刷屏。
+_rank_unread_key = None
+_rank_unread_count = 0
+_rank_unread_hint_shown = False
 _keep_score_count = 0
 # 最近一次段位读数（供 Web / 浮窗显示，None = 还没读过）与它发生在哪一步
 # （"点「开始」前" / "点「开始」后" / "选择套牌界面"）——页面据此说明"到底检测了没有"。
@@ -157,6 +175,48 @@ def _automation_state_with_revision():
     return snapshot, log_state.revision
 
 
+def _mulligan_capture_roi(config):
+    """换牌建议的截取区域：在校准框基础上向上扩，避免第一行被裁掉。"""
+    roi = getattr(config, "mulligan_recommendation_roi", None)
+    if roi is None:
+        roi = getattr(config, "recommendation_roi", None)
+    if roi is None:
+        return None
+    try:
+        left, top, right, bottom = (int(v) for v in roi)
+    except (TypeError, ValueError):
+        return roi
+    if right <= left or bottom <= top:
+        return roi
+    return (left, max(0, top - _MULLIGAN_ROI_TOP_PADDING), right, bottom)
+
+
+def _mulligan_wide_roi(config):
+    """换牌建议的兜底宽区域：连面板顶部和水印一起截。
+
+    实测盒子的提示层画在一个覆盖全屏的透明 Qt 窗口里，没有独立的
+    “AI 提示窗口”句柄可按窗口矩形自适应；真正会变的是面板内容高度和
+    首行位置。正常区域读不到任何建议（recommendation_panel_empty）时，
+    改用这块更宽的区域重读一次，成功后本次运行一直沿用。
+    """
+    roi = getattr(config, "mulligan_recommendation_roi", None)
+    if roi is None:
+        roi = getattr(config, "recommendation_roi", None)
+    if roi is None:
+        return None
+    try:
+        left, top, right, bottom = (int(v) for v in roi)
+    except (TypeError, ValueError):
+        return roi
+    if right <= left or bottom <= top:
+        return roi
+    width, height = getattr(config, "desktop_size", (1920, 1080))
+    return (max(0, left - _MULLIGAN_WIDE_LEFT_PADDING),
+            max(0, top - _MULLIGAN_WIDE_TOP_PADDING),
+            min(int(width), right + _MULLIGAN_WIDE_RIGHT_PADDING),
+            min(int(height), bottom + _MULLIGAN_WIDE_BOTTOM_PADDING))
+
+
 def initialize_recommendation_automation():
     """Rebuild per-game flows while reusing expensive OCR components.
 
@@ -167,8 +227,11 @@ def initialize_recommendation_automation():
     """
     global auto_mulligan_flow, recommendation_flow
     global recommendation_config, recommendation_capture, mulligan_capture
+    global mulligan_wide_capture
+    global _mulligan_wide_mode, _mulligan_wide_base, _mulligan_wide_logged
     global recommendation_parser, recommendation_reader
     global mulligan_reader, recommendation_validator
+    global _ai_advisor_announced
 
     # 轻量：每次都重建，以便拾取校准后的最新 ROI / 尺寸配置。
     recommendation_config = RecommendationConfig()
@@ -177,8 +240,18 @@ def initialize_recommendation_automation():
     # 换牌把每回合的 OCR 截图一起放大。
     mulligan_capture = DesktopCapture(
         recommendation_config,
-        roi=getattr(recommendation_config, "mulligan_recommendation_roi",
-                    recommendation_config.recommendation_roi))
+        roi=_mulligan_capture_roi(recommendation_config))
+    saved_mulligan_roi = tuple(
+        getattr(recommendation_config, "mulligan_recommendation_roi", None)
+        or recommendation_config.recommendation_roi)
+    if saved_mulligan_roi != _mulligan_wide_base:
+        # 校准框变了就重新从常规区域开始试，避免旧会话的宽区域沿用错位置。
+        _mulligan_wide_base = saved_mulligan_roi
+        _mulligan_wide_mode = False
+        _mulligan_wide_logged = False
+    mulligan_wide_capture = DesktopCapture(
+        recommendation_config,
+        roi=_mulligan_wide_roi(recommendation_config))
 
     if recommendation_parser is None:
         recommendation_parser = RecommendationParser()
@@ -203,12 +276,34 @@ def initialize_recommendation_automation():
         recommendation_validator = RecommendationValidator(
             recommendation_config)
 
+    def _read_mulligan_evidence(capture):
+        return mulligan_reader.read(
+            lambda: capture.capture(ocr_panel_ok=True),
+            capture.crop_recommendation)
+
     def read_mulligan_action():
         # 换牌面板是否在场，由 OCR 证据裁定：识别出的文本必须能解析出
         # `替换N号位卡牌` 换牌句式（无"打法参考A"信标的专用 reader）。
-        evidence = mulligan_reader.read(
-            lambda: mulligan_capture.capture(ocr_panel_ok=True),
-            mulligan_capture.crop_recommendation)
+        global _mulligan_wide_mode, _mulligan_wide_logged
+        capture = (mulligan_wide_capture if _mulligan_wide_mode
+                   else mulligan_capture)
+        try:
+            evidence = _read_mulligan_evidence(capture)
+        except Exception as exc:
+            # 只对“区域里没有任何可解析文字”做宽区域兜底；读不清/不稳定
+            # 仍按原逻辑重试，避免把动画中间帧误判成区域裁切。
+            if (_mulligan_wide_mode
+                    or "recommendation_panel_empty" not in str(exc)):
+                raise
+            _mulligan_wide_mode = True
+            if not _mulligan_wide_logged:
+                _mulligan_wide_logged = True
+                try:
+                    manual_controller.output(
+                        "[SYS] 换牌建议首行可能被裁，已自动扩大识别区域重试。")
+                except Exception:
+                    pass
+            evidence = _read_mulligan_evidence(mulligan_wide_capture)
         action = recommendation_parser.parse(
             evidence, log_state.game_num_turns_in_play, log_state.revision)
         if action.action != ActionKind.MULLIGAN:
@@ -218,7 +313,9 @@ def initialize_recommendation_automation():
     auto_mulligan_flow = MulliganFlow(
         click, read_mulligan_action, _automation_state,
         action_context=click.hearthstone_action_session,
-        stopped=shutdown_event.is_set,
+        stopped=_mulligan_stopped,
+        sleep=_wait_mulligan,
+        confirm_ready=lambda: confirm_button_present(),
         # 上游时序：OCR 前的每局等待由 ChoosingCardAction 的 ready 延时负责；
         # OCR 成功后立即点击，不再叠加缓冲（mulligan_post_ocr_delay=0）。
         first_delay=recommendation_config.mulligan_post_ocr_delay_seconds,
@@ -226,6 +323,19 @@ def initialize_recommendation_automation():
     # 换牌故意**不接**「活人感」：换牌是开局固定流程，提交后马上进入对局，
     # 对着手牌区随机悬停既不像真人也没意义（用户实测反馈）。活人感只挂在下面
     # 对局内的 RecommendationFlow 上。
+    # 外部大模型顾问（默认关闭）：只读状态 + 盒子推荐，后台记录建议，不点击。
+    # 初始化失败/没配置都退化为 None，绝对不影响原有推荐链路。
+    try:
+        from src.ai.advisor import get_advisor
+        ai_advisor = get_advisor()
+    except Exception as exc:
+        ai_advisor = None
+        debug_print(f"外部 AI 顾问初始化失败：{type(exc).__name__}: {exc}")
+    if (ai_advisor is not None and ai_advisor.enabled
+            and not _ai_advisor_announced):
+        _ai_advisor_announced = True
+        manual_controller.output(
+            "[SYS] 外部 AI 顾问已启用：只记录建议，不参与点击。")
     recommendation_flow = RecommendationFlow(
         capture=recommendation_capture,
         reader=recommendation_reader,
@@ -241,6 +351,7 @@ def initialize_recommendation_automation():
             recommendation_config.draw_extra_delay_per_card_seconds),
         post_action_pause=_human_like_post_action_pause,
         stopped=shutdown_event.is_set,
+        advisor=ai_advisor,
     )
 
 
@@ -345,6 +456,7 @@ def reset_game_session():
     global _name_match_result
     global _oppo_minion_ids
     global _rank_stop_triggered, _rank_stop_stop_reason
+    global _post_game_failed_generation
     initialize_recommendation_automation()
     active_game_generation = log_state.game_generation
     choose_hero_count = 0
@@ -354,6 +466,7 @@ def reset_game_session():
     _snapshot_cache_key = None
     _snapshot_cache = None
     _mulligan_diagnostic_key = None
+    _post_game_failed_generation = None
     _concede_streak = 0
     _concede_last_turn = None
     _concede_triggered = False
@@ -385,6 +498,7 @@ def init():
     global _rank_stop_triggered, _rank_stop_stop_reason
     global _rank_last_read
     global _keep_score_count
+    global _post_game_failed_generation
 
     log_state = LogState()
     log_iter = log_iter_func(HEARTHSTONE_LOG_ROOT)
@@ -396,6 +510,7 @@ def init():
     _snapshot_cache_key = None
     _snapshot_cache = None
     _mulligan_diagnostic_key = None
+    _post_game_failed_generation = None
     _concede_streak = 0
     _concede_last_turn = None
     _concede_triggered = False
@@ -510,28 +625,111 @@ def wait_for_log_update(start_revision=None, timeout=2.0):
     """Wait briefly for evidence that an input changed game state."""
     if start_revision is None:
         start_revision = log_state.revision
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if update_log_state() and log_state.revision > start_revision:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        _check_stop()
+        updated = update_log_state()
+        _check_stop()
+        if updated and log_state.revision > start_revision:
             return True
+        remaining = deadline - time.monotonic()
+        if remaining > 0 and shutdown_event.wait(min(0.05, remaining)):
+            raise SystemExit(0)
     manual_controller.output("尚未检测到状态变化，请查看游戏后刷新或重试。")
     return False
 
 
+# 换牌阶段最多等 3 分钟：炉石自己的换牌计时 + 双方动画偶尔接近 90 秒，
+# 原来 90 秒会在游戏刚自动开始时把自动化停掉。真正卡死由存活检测兜底
+# （Power.log 停滞 300 秒或炉石进程消失会立即停机）。
+_MULLIGAN_TIMEOUT_SECONDS = 180.0
+# 盒子换牌建议的第一行常贴着面板上沿；校准框从 y=200 开始时会把
+# 「替换N号位卡牌」裁掉半行，OCR 只剩卡名和水印。截取时统一上扩，
+# 不改用户保存的校准值。
+_MULLIGAN_ROI_TOP_PADDING = 56
+# 兜底宽区域：面板上沿再上扩 160px、右侧多留 64px、底部多留 40px。
+# 覆盖“首行/水印被裁”以及 4 条留牌把面板撑高的情况；仍以校准框为基准，
+# 不写死绝对坐标。
+_MULLIGAN_WIDE_LEFT_PADDING = 8
+_MULLIGAN_WIDE_TOP_PADDING = 160
+_MULLIGAN_WIDE_RIGHT_PADDING = 64
+_MULLIGAN_WIDE_BOTTOM_PADDING = 40
+# 确认按钮补探间隔：按钮比建议文本晚出现时，按这个间隔再看一眼，
+# 不必白等完整 retry_delay。
+_MULLIGAN_CONFIRM_POLL_SECONDS = 0.5
+_mulligan_deadline = None
+_mulligan_input_started = False
+
+
+def _check_stop():
+    if quitting_flag or shutdown_event.is_set():
+        raise SystemExit(0)
+
+
+def _mulligan_stopped():
+    _check_stop()
+    check_hearthstone_liveness()
+    _check_stop()
+    return (_mulligan_deadline is not None
+            and time.monotonic() >= _mulligan_deadline)
+
+
+def _wait_mulligan(seconds):
+    # 长等待每秒检查存活，急停由事件立即唤醒。
+    remaining = max(0.0, seconds)
+    while remaining > 0 and not _mulligan_stopped():
+        step = min(remaining, 1.0)
+        if _mulligan_deadline is not None:
+            step = min(step, _mulligan_deadline - time.monotonic())
+        if step <= 0:
+            break
+        if shutdown_event.wait(step):
+            raise SystemExit(0)
+        remaining -= step
+
+
+def _mulligan_timeout():
+    # 截止时刻可能刚好收到第一回合或结算日志，最后复读一次再决定是否停机。
+    _check_stop()
+    generation = mulligan_delay_generation
+    try:
+        fresh = refresh_snapshot()
+    except Exception:
+        fresh = None
+    _check_stop()
+    if fresh is not None:
+        if fresh.is_end:
+            return FSM_QUITTING_BATTLE
+        if fresh.game_num_turns_in_play > 0:
+            return FSM_BATTLING
+        if generation is not None and generation != log_state.game_generation:
+            return FSM_CHOOSING_CARD
+    reason = "无法读取对局状态" if fresh is None else "仍未进入第一回合"
+    _alert_hearthstone_gone(
+        f"换牌等待超时（{_MULLIGAN_TIMEOUT_SECONDS:.0f} 秒），{reason}")
+    raise SystemExit(0)
+
+
 def wait_until_battle_starts():
-    loop_count = 0
-    while True:
+    generation = log_state.game_generation
+    deadline = time.monotonic() + _MULLIGAN_TIMEOUT_SECONDS
+    if _mulligan_deadline is not None:
+        deadline = min(deadline, _mulligan_deadline)
+    while not _mulligan_stopped():
         if not update_log_state():
             return FSM_ERROR
+        _check_stop()
         if log_state.is_end:
             return FSM_QUITTING_BATTLE
         if log_state.game_num_turns_in_play > 0:
             return FSM_BATTLING
-        loop_count += 1
-        if loop_count >= 60:
-            warn_print("Time out in Choosing Card")
-            return FSM_ERROR
-        time.sleep(STATE_CHECK_INTERVAL)
+        if generation != log_state.game_generation:
+            return FSM_CHOOSING_CARD
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        _wait_mulligan(min(STATE_CHECK_INTERVAL, remaining))
+    return _mulligan_timeout()
 
 
 def system_exit():
@@ -702,8 +900,10 @@ def MatchingAction():
 
 def ChoosingCardAction():
     global choose_hero_count, mulligan_delay_generation
-    global quitting_flag, stop_after_current_game, shutdown_event
+    global _mulligan_deadline, _mulligan_input_started
     choose_hero_count = 0
+    _check_stop()
+    entered = time.monotonic()
 
     print_out()
     snapshot = refresh_snapshot()
@@ -716,13 +916,19 @@ def ChoosingCardAction():
 
     # CREATE_GAME increments game_generation.  Bind the ready delay to that
     # generation so every match waits once, including matches after the first.
+    if (_mulligan_deadline is None
+            or mulligan_delay_generation != log_state.game_generation):
+        _mulligan_deadline = entered + _MULLIGAN_TIMEOUT_SECONDS
+        _mulligan_input_started = False
     while mulligan_delay_generation != log_state.game_generation:
         waiting_generation = log_state.game_generation
         delay = recommendation_config.mulligan_ready_delay_seconds
         # 用统一的 _sleep_with_delay：推送"延时 Ns 后"启动浮窗进度条，
         # sleep 后再推"延时结束"清除，与换牌重试的进度表行为一致。
-        _sleep_with_delay(delay, "换牌前识别")
+        _sleep_with_delay(delay, "换牌前识别", mulligan=True)
         mulligan_delay_generation = waiting_generation
+        if _mulligan_stopped():
+            return _mulligan_timeout()
         snapshot = refresh_snapshot()
         if snapshot is None:
             return FSM_ERROR
@@ -731,27 +937,14 @@ def ChoosingCardAction():
         if snapshot.game_num_turns_in_play > 0:
             return FSM_BATTLING
 
+    if _mulligan_stopped():
+        return _mulligan_timeout()
+    if _mulligan_input_started:
+        return wait_until_battle_starts()
     if auto_mulligan_flow is not None:
-        auto_mulligan_flow.reset_delay()  # 每局首次用 ready(7)，重试用 post_ocr(5)
-        # 换牌自动流（理想流程）：
-        #   每局 ready(20s) 等待后进入循环 → 每隔 mulligan_retry(5s) 一次：
-        #     ① 先检测屏幕中间“确认”按钮是否在场（面板就绪的物理信号）
-        #     ② 在    → OCR 左侧留牌建议并执行换牌（替换+确认）
-        #        不在 → 等 mulligan_retry_delay 再试
-        #   点击后转为“确认按钮是否消失”校验：消失=已提交，仍在=未提交重试。
-        confirmed_waiting = False
-        verified = False
-        # 重试间隔（面板未就绪/推荐暂不可执行/确认未消失时每轮等待）。
-        # 不复用 post_ocr（那是“识别→点击”缓冲）：上游 post_ocr=0 时，
-        # 若重试也取 0 会变成 0 秒忙等（CPU 空转 + 疯狂截图）。独立默认 5s。
-        retry_delay = recommendation_config.mulligan_retry_delay_seconds
-        while True:
-            # 循环内必须检查停止标志：主循环只在状态分发处检查，
-            # 本循环若能无限运行，立即停止后鼠标会继续点击。
-            # 「本局结束后停止」不在此处生效（那是打完本局才停），
-            # 本局内随时可通过 request_cancel_stop_after_game 反悔。
-            if quitting_flag:
-                sys.exit(0)
+        auto_mulligan_flow.reset_delay()
+        retry_delay = max(0.3, recommendation_config.mulligan_retry_delay_seconds)
+        while not _mulligan_stopped():
             fresh = refresh_snapshot()
             if fresh is None:
                 return FSM_ERROR
@@ -759,37 +952,49 @@ def ChoosingCardAction():
                 return FSM_QUITTING_BATTLE
             if fresh.game_num_turns_in_play > 0:
                 return FSM_BATTLING
-            if confirmed_waiting:
-                if not verified:
-                    verified = True
-                    # 点击确认后等界面切换，再检测“确认”按钮是否还在：
-                    # 还在 → 换牌未提交成功，重新执行；消失 → 已提交。
-                    time.sleep(0.5)
-                    if confirm_button_present():
-                        confirmed_waiting = False
-                        verified = False
-                        _report_mulligan_diagnostic(
-                            "confirm_still_there",
-                            "换牌确认仍在（未提交成功），重新执行……")
-                        continue
-                time.sleep(0.3)
+            if mulligan_delay_generation != log_state.game_generation:
+                return FSM_CHOOSING_CARD
+            if _mulligan_stopped():
+                return _mulligan_timeout()
+            ready = confirm_button_present()
+            if ready is not True:
+                # 确认按钮常常比建议文本晚 2~5 秒出现：在原来的重试间隔内
+                # 每 0.5 秒补探一次，出现就立刻继续，不必白等满 5 秒。
+                ready = _wait_for_confirm_button(retry_delay, initial=ready)
+            if ready is not True:
+                if ready is None:
+                    _report_mulligan_diagnostic(
+                        "confirm_unknown", "确认按钮识别失败，等待重试……")
+                else:
+                    _report_mulligan_diagnostic(
+                        "confirm_absent", "确认按钮未检测到，等待重试……")
+                # 补探已经等满 retry_delay；回到循环开头刷新状态。
                 continue
-            # 每轮开头先检测“确认”按钮：在 → 执行换牌；不在 → 等 retry 再试。
-            if not confirm_button_present():
-                _report_mulligan_diagnostic(
-                    "confirm_absent",
-                    "确认按钮未检测到（面板尚未就绪或已提交），等待重试……")
-                _sleep_with_delay(retry_delay, "换牌重试")
-                continue
+            if _mulligan_stopped():
+                return _mulligan_timeout()
+            if hasattr(mulligan_reader, "clear_diagnostics"):
+                mulligan_reader.clear_diagnostics()
             result = auto_mulligan_flow.run()
-            if result.status == MulliganStatus.CONFIRMED:
-                confirmed_waiting = True
-                verified = False
-                _report_mulligan_diagnostic(
-                    "confirmed", "已执行换牌，检测确认按钮……")
-                time.sleep(0.3)
-                continue
+            _check_stop()
+            if result.status in (MulliganStatus.CONFIRMED, MulliganStatus.UNCERTAIN):
+                # 牌位点击是切换操作。提交动画、按钮识别失败和部分执行都
+                # 无法证明原选择已清除，本局不再重放，等日志确认阶段变化。
+                _mulligan_input_started = True
+                if result.status == MulliganStatus.UNCERTAIN:
+                    message = f"换牌点击结果未知，停止重复点击：{result.diagnostics}"
+                else:
+                    message = "已执行换牌，等待对局开始……"
+                code = result.status.value
+                if result.status == MulliganStatus.UNCERTAIN:
+                    code = f"uncertain:{result.diagnostics}"
+                _report_mulligan_diagnostic(code, message)
+                return wait_until_battle_starts()
+            if _mulligan_stopped():
+                return _mulligan_timeout()
             message = f"换牌推荐暂不可执行，继续重试：{result.diagnostics}"
+            if "recommendation_panel_empty" in result.diagnostics:
+                message = ("盒子换牌面板暂无可执行的留牌建议（只读到面板说明文字），"
+                          "请确认炉石盒子已正常显示推荐……")
             # 换牌面板已不在/阶段已变更时给出更明确提示，避免误以为卡死。
             diag = result.diagnostics
             if (diag == "recommendation_is_not_mulligan"
@@ -801,9 +1006,12 @@ def ChoosingCardAction():
                 message = ("换牌阶段未检测到可执行的留牌面板（可能已提交或"
                            "面板未就绪），等待对局开始……")
             _report_mulligan_diagnostic(result.diagnostics, message)
-            _sleep_with_delay(retry_delay, "换牌重试")
+            _sleep_with_delay(retry_delay, "换牌重试", mulligan=True)
+        return _mulligan_timeout()
 
     selected = manual_controller.choose_mulligan(snapshot)
+    if _mulligan_stopped():
+        return _mulligan_timeout()
     fresh_snapshot = refresh_snapshot()
     if fresh_snapshot is None:
         return FSM_ERROR
@@ -816,17 +1024,16 @@ def ChoosingCardAction():
         return FSM_CHOOSING_CARD
     try:
         with click.hearthstone_action_session():
-            try:
-                for hand_index in selected:
-                    click.replace_starting_card(
-                        hand_index, fresh_snapshot.my_hand_card_num)
-                click.commit_choose_card()
-            except Exception:
-                try:
-                    click.cancel_click()
-                except Exception:
-                    pass
-                raise
+            for hand_index in selected:
+                if _mulligan_stopped():
+                    return _mulligan_timeout()
+                _mulligan_input_started = True
+                click.replace_starting_card(
+                    hand_index, fresh_snapshot.my_hand_card_num)
+            if _mulligan_stopped():
+                return _mulligan_timeout()
+            _mulligan_input_started = True
+            click.commit_choose_card()
     except Exception as exc:
         manual_controller.output(f"留牌鼠标操作失败：{exc}")
         return FSM_ERROR
@@ -878,6 +1085,13 @@ def _report_mulligan_diagnostic(code, message):
     变化时输出一次，浮窗能稳定看见卡在哪一步。
     """
     global _mulligan_diagnostic_key
+    # 浮窗只提示一次，错误归档需要逐次统计。
+    try:
+        import feedback
+        feedback.note_mulligan_attempt(code, reader=mulligan_reader,
+                                       confirm_roi=_confirm_roi)
+    except Exception:
+        pass
     if _mulligan_diagnostic_key == code:
         return
     try:
@@ -887,7 +1101,7 @@ def _report_mulligan_diagnostic(code, message):
     _mulligan_diagnostic_key = code
 
 
-def _sleep_with_delay(seconds: float, desc: str) -> None:
+def _sleep_with_delay(seconds: float, desc: str, *, mulligan=False) -> None:
     """等待并驱动浮窗底部延时进度条（进度条识别"延时 Ns 后"字样）。
 
     换牌重试/等待类延时若直接用 time.sleep，浮窗倒计时表不会启动（它只
@@ -899,12 +1113,18 @@ def _sleep_with_delay(seconds: float, desc: str) -> None:
         manual_controller.output(f"[SYS] {desc}：延时 {seconds:.0f}s 后……")
     except Exception:
         pass
-    if seconds > 0:
-        time.sleep(seconds)
     try:
-        manual_controller.output("[SYS] 延时结束")
-    except Exception:
-        pass
+        _check_stop()
+        if mulligan:
+            _wait_mulligan(seconds)
+        elif shutdown_event.wait(seconds):
+            raise SystemExit(0)
+        _check_stop()
+    finally:
+        try:
+            manual_controller.output("[SYS] 延时结束")
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------- 炉石存活检测
@@ -914,14 +1134,17 @@ def _sleep_with_delay(seconds: float, desc: str) -> None:
 # 判定退出后：日志 ERROR 级别醒目告警 + 推入浮窗 + 自动停止自动化。
 # 判定细节（进程信号权威、日志停滞只在对局中参考）见
 # src/safety/hearthstone_liveness.py 的模块说明。
-_LIVENESS_IN_GAME_STATES = (FSM_CHOOSING_CARD, FSM_BATTLING,
-                            FSM_QUITTING_BATTLE)
+# 结算阶段 Power.log 本来就不会再写（对局已结束），把它算作“对局中”会在
+# 结算界面停住时误报“炉石无响应”。结算有自己的超时保护。
+_LIVENESS_IN_GAME_STATES = (FSM_CHOOSING_CARD, FSM_BATTLING)
 
 
 def _liveness_detail() -> str:
     """存活告警的旁证：最近一次自动化诊断 + 连续推荐读取失败次数。"""
     parts = []
-    if last_automation_diagnostic:
+    if FSM_state == FSM_CHOOSING_CARD and _mulligan_diagnostic_key:
+        parts.append(f"最近换牌诊断：{_mulligan_diagnostic_key}")
+    elif last_automation_diagnostic:
         parts.append(f"最近自动化诊断：{last_automation_diagnostic}")
     if _ocr_fail_streak:
         parts.append(f"连续 {_ocr_fail_streak} 次推荐读取失败")
@@ -941,6 +1164,14 @@ def _alert_hearthstone_gone(message: str) -> None:
         manual_controller.output(f"[SYS] {alert}")
     except Exception:
         pass
+    quitting_flag = True
+    shutdown_event.set()
+
+
+def _stop_automation_silent(message: str) -> None:
+    """记录告警标志并停止自动化；调用方已经打印过日志，这里不再重复输出。"""
+    global quitting_flag, _liveness_alert
+    _liveness_alert = message
     quitting_flag = True
     shutdown_event.set()
 
@@ -1091,8 +1322,11 @@ _MAX_RANK_NUMBER = 100000
 # 小字号放大后再送 OCR（与 AI胜率浮动条同一套做法）。
 _POST_GAME_OCR_SCALE = 2.0
 # 收尾总轮数上限：每轮 = 点一下待命点 + 等 _POST_GAME_CLICK_WAIT 秒 +（可选）OCR。
-# 40 轮约 2~3 分钟；超时走原 FSM_ERROR 自愈路径（重启炉石），与改动前一致。
+# 40 轮约 2~3 分钟。单次超限只上报一次，由 HandleErrorAction 判断这一局是否
+# 已经失败过——同一局不再重进结算，避免“40 轮又 40 轮”无限重置。
 _POST_GAME_MAX_CYCLES = 40
+# 结算单次最长耗时：到点无论轮数是否用完都停止，避免在结算界面长时间空转。
+_POST_GAME_MAX_SECONDS = 60.0
 _POST_GAME_CLICK_WAIT = 1.2
 # 检测「开始」的尝试间隔：每轮点完前两个点就检查一次，读不到就下一轮再查。
 # 段位的读取时机见 QuittingBattle / ChoosingHeroAction（点「开始」之前先读一次，
@@ -1352,6 +1586,12 @@ def read_rank_region(strict: bool = False, min_confidence: float = 0.0) -> dict:
             parsed["blank"] = False
             parsed["bright"] = result["bright"]
             return parsed
+    # 没读到数字时也把 OCR 看到的文字带回去：日志能直接区分
+    # 「段位框里是钻石 III（还没上传说）」和「框偏了，读到的是别的东西」。
+    seen = [str(getattr(line, "text", "") or "").strip() for line in lines]
+    seen = [item for item in seen if item]
+    if seen:
+        result["raw"] = " / ".join(seen)[:200]
     return result
 
 
@@ -1437,6 +1677,7 @@ def _read_rank_target(attempts=None, wait=None, label="选择套牌界面",
     """
     global _rank_stop_triggered, _rank_stop_stop_reason, _rank_last_read
     global _rank_last_phase
+    global _rank_unread_key, _rank_unread_count, _rank_unread_hint_shown
     if _rank_stop_triggered:
         return ""
     cfg = rank_stop_settings()
@@ -1468,9 +1709,26 @@ def _read_rank_target(attempts=None, wait=None, label="选择套牌界面",
                       f"不够 {_RANK_MIN_BRIGHT_PIXELS} 个）")
         else:
             reason = f"没读到数字（截图/OCR 未读到，已试 {total} 次）"
-        manual_controller.output(
-            f"[SYS] 段位目标检测（{label}）：{reason} —— 按「还没上传说」处理。")
+        key = (label, reason)
+        if key != _rank_unread_key:
+            _rank_unread_key = key
+            _rank_unread_count = 1
+            hint = ""
+            if not _rank_unread_hint_shown:
+                _rank_unread_hint_shown = True
+                hint = "（如已上传说仍读不到，请校准段位框）"
+            manual_controller.output(
+                f"[SYS] 段位目标检测（{label}）：{reason} —— "
+                f"按「还没上传说」处理。{hint}")
+        else:
+            _rank_unread_count += 1
+            if _rank_unread_count in (5, 10) or _rank_unread_count % 20 == 0:
+                manual_controller.output(
+                    f"[SYS] 段位目标检测：已连续 {_rank_unread_count} 次未读到"
+                    "名次，仍按「还没上传说」处理。")
         return ""
+    _rank_unread_key = None
+    _rank_unread_count = 0
     action = _rank_action_for(reading, cfg)
     target = _rank_target_number(cfg)
     if action == "keep":
@@ -1594,32 +1852,71 @@ def click_post_game_point():
     click.commit_error_report()
 
 
-def confirm_button_present() -> bool:
-    """换牌“确认”按钮是否仍在屏幕中间（提交后应消失）。
-
-    用于换牌点击后的二次校验：确认按钮还在 → 换牌未提交成功，需重试；
-    确认按钮消失 → 已提交，等待对局开始。用 OCR 读按钮区域的“确认”二字。
-    """
+def _post_game_capture(max_width: int = 960):
+    """抓一张客户区缩略图，供结算失败归档；抓不到返回 None。"""
     try:
         import cv2
         import numpy as np
         from PIL import ImageGrab
+        from display_mapping import display_mapping
+        mapping = display_mapping()
+        if mapping is not None:
+            box = tuple(int(v) for v in mapping.client_box)
+            rgb = np.asarray(ImageGrab.grab(bbox=box, all_screens=False))
+        else:
+            rgb = np.asarray(ImageGrab.grab(all_screens=False))
+        img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        if img.shape[1] > max_width:
+            scale = max_width / float(img.shape[1])
+            img = cv2.resize(img, None, fx=scale, fy=scale)
+        return img
     except Exception:
-        return False
+        return None
+
+
+def confirm_button_present() -> bool | None:
+    """确认按钮可见为 True，未发现为 False，截图或识别失败为 None。"""
+    global _confirm_roi
+    _confirm_roi = None
     try:
+        import cv2
+        import numpy as np
+        from PIL import ImageGrab
         from display_mapping import box_to_screen, display_mapping
         box = recommendation_config.mulligan_confirm_roi
         screen_box = box_to_screen(box, display_mapping())
         rgb = np.asarray(ImageGrab.grab(
             bbox=tuple(int(v) for v in screen_box), all_screens=False))
         img = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        _confirm_roi = img
         evidence = mulligan_reader.backend.recognize(
             img, f"confirm-{time.time():.3f}", "confirm")
-    except Exception:
+        if any("确认" in line.text and line.confidence >= 0.5
+               for line in evidence.lines):
+            return True
+        if any("确认" in line.text for line in evidence.lines):
+            return None
         return False
-    return any(
-        "确认" in line.text and line.confidence >= 0.5
-        for line in evidence.lines)
+    except Exception:
+        return None
+
+
+def _wait_for_confirm_button(timeout, initial=None):
+    """在 timeout 内反复探测换牌「确认」按钮，出现即返回 True。
+
+    盒子的确认按钮通常比建议文本晚 2~5 秒出现。原来首检没看到就整整等一个
+    retry_delay（默认 5s），换牌会被白白拖慢；这里按 0.5s 间隔补探，最多等到
+    原间隔，按钮一出现就继续。只会截图/OCR，不会点击。
+    """
+    ready = confirm_button_present() if initial is None else initial
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    while ready is not True and not _mulligan_stopped():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        _wait_mulligan(min(_MULLIGAN_CONFIRM_POLL_SECONDS, remaining))
+        ready = confirm_button_present()
+    return ready
 
 
 # ---------------------------------------------------------------- 自动投降检测
@@ -2078,6 +2375,8 @@ def run_automatic_battle_step():
         _do_concede(reason=f"识别为对方卡组「{surrender_hit['name']}」")
         return None
     if not snapshot.is_my_turn:
+        # 不 clear_turn_park：对手回合也沿用本回合选好的自然待命点，
+        # 否则每次切到对手回合，鼠标都会掉回左上角固定复位点。
         # 活人感：对手回合里出现新随从就移上去悬停（只移动不点击）；
         # 这里本来就在空转等对手，不会拖慢自己的操作。
         _human_like_opponent_minions(snapshot)
@@ -2092,12 +2391,18 @@ def run_automatic_battle_step():
         _do_concede()
         # 认输后不立即返回结算，等上面 is_end 分支（日志 COMPLETE）再计数。
         return None
-    _report_automation_diagnostic("my_turn", "轮到己方操作：开始读取推荐……")
     turn = snapshot.game_num_turns_in_play
     if player_turn_delay_key != turn:
         # 每个新回合开始只延时一次（给盒子更新推荐留时间），
         # 同回合内的多次出牌操作之间不重复延时。
         player_turn_delay_key = turn
+        _report_automation_diagnostic("my_turn", "轮到己方操作：开始读取推荐……")
+        click.begin_turn_park(
+            recommendation_config,
+            label=f"回合 {turn}",
+            active=lambda: (FSM_state == FSM_BATTLING
+                            and not log_state.is_end and not _concede_triggered),
+            stopped=shutdown_event.is_set)
         delay = recommendation_config.pre_action_delay_seconds
         label = f"回合 {turn} 延时"
         # 第一回合额外延时：开局生效的全局卡（如黑暗主教本尼迪塔斯）要跑
@@ -2123,16 +2428,29 @@ def run_automatic_battle_step():
         _ocr_fail_streak += 1
         if result.diagnostics == "discover_choice_still_open":
             message = "发现选择仍在，准备重新点击。"
+        elif "recommendation_panel_empty" in result.diagnostics:
+            message = ("盒子推荐面板暂无内容（只读到面板说明文字），"
+                       "等待盒子刷新推荐……")
+        elif "recommendation_panel" in result.diagnostics:
+            message = ("盒子推荐面板不可见（可能被其他窗口遮挡，或屏幕被"
+                       "护眼工具调暗），等待面板恢复……")
         else:
             message = (
                 "当前推荐暂不可执行，继续重试："
                 f"{result.diagnostics}")
         _report_automation_diagnostic(
             f"retry:{result.diagnostics}", message)
+        if result.diagnostics.startswith(("CaptureEnvironmentError:required_process_missing",
+                                          "CaptureEnvironmentError:process_query_failed")):
+            # 缺失进程恢复前降低轮询频率，急停可直接打断。
+            shutdown_event.wait(1.0)
     elif result.status == FlowStepStatus.OBSERVE:
+        _ocr_fail_streak = 0
         observe_messages = {
             "opponent_turn": "等待对手操作。",
             "waiting_recommendation_update": "等待盒子更新推荐。",
+            "waiting_result": "等待上一操作的结果，暂不重复点击。",
+            "stopped": "已停止操作。",
             "stale_mulligan_recommendation": "等待盒子刷新对局推荐。",
         }
         message = observe_messages.get(
@@ -2148,8 +2466,6 @@ def run_automatic_battle_step():
 
 
 def Battling():
-    global win_count, game_count
-
     print_out()
     while True:
         if quitting_flag:
@@ -2160,18 +2476,39 @@ def Battling():
         if quitting_flag:
             sys.exit(0)
         next_state = run_automatic_battle_step()
-        if next_state == FSM_QUITTING_BATTLE:
-            # 对局真正结束才计数：game_count=已完成场数，win_count=胜场。
-            game_count += 1
-            if log_state.my_entity.query_tag("PLAYSTATE") == "WON":
-                win_count += 1
-                info_print("你赢得了这场对战")
-            else:
-                info_print("你输了")
-            return next_state
-        if next_state == FSM_ERROR:
+        if next_state in (FSM_QUITTING_BATTLE, FSM_ERROR):
             return next_state
         time.sleep(0.2)
+
+
+def _settle_battle(state, generation):
+    """返回是否已处理；只有本局仍缺少结果时才需要补读。"""
+    global game_count, win_count, _last_scored_game
+
+    # 恢复会重建 LogState，局号可重用；同一实例则由 CREATE_GAME 递增局号。
+    key = (state, generation)
+    if state is not log_state or state.game_generation != generation or key == _last_scored_game:
+        return True
+    try:
+        if not state.is_end:
+            return True
+        result = state.my_entity.query_tag("PLAYSTATE")
+    except (KeyError, AttributeError):
+        return False
+    if result == "TIED":
+        info_print("本局平局，不计入胜负。")
+        return True
+    if result not in ("WON", "LOST"):
+        return False
+
+    _last_scored_game = key
+    game_count += 1
+    if result == "WON":
+        win_count += 1
+        info_print("你赢得了这场对战")
+    else:
+        info_print("你输了")
+    return True
 
 
 def QuittingBattle():
@@ -2191,17 +2528,63 @@ def QuittingBattle():
     画得晚、又容易被胜负动画干扰，读它既不准也没必要——回到选卡组界面时
     右上角就是当前名次，那里的读数才是权威。
     """
-    print_out()
+    global last_automation_diagnostic
+    global _post_game_failed_generation
 
+    print_out()
+    # 进入结算就清掉上一阶段的诊断旁证，避免停止告警引用旧状态。
+    last_automation_diagnostic = None
+
+    # 换牌期提前结束和正常对战都在这里结算。COMPLETE 可能先于 PLAYSTATE。
+    state_at_end = log_state
+    generation = state_at_end.game_generation
+    if (getattr(state_at_end, "game_entity_id", 0)
+            and not getattr(state_at_end, "is_end", True)):
+        # 屏幕/结束横幅先到、Power.log 还没写 COMPLETE 时，旧代码会把
+        # “还没结束”当成“已处理”，pending=False，整局胜负就此丢掉。
+        # 先补读一次；仍未结束就回战斗循环继续观察，绝不在可能还活着的
+        # 对局上点结算用的两个中间点。
+        try:
+            update_log_state()
+        except Exception:
+            pass
+        if (getattr(state_at_end, "game_entity_id", 0)
+            and not getattr(state_at_end, "is_end", True)):
+            return FSM_BATTLING
+    # 确认要进结算了：清掉对局内的自然待命点，结算/选卡组界面改回复位点。
+    click.clear_turn_park()
+    pending = state_at_end.game_entity_id and not _settle_battle(state_at_end, generation)
     time.sleep(5)
 
+    deadline = time.monotonic() + _POST_GAME_MAX_SECONDS
     cycle = 0
     while True:
+        if time.monotonic() >= deadline:
+            message = (f"结算界面 {_POST_GAME_MAX_SECONDS:.0f} 秒内仍未识别到"
+                       "「开始」按钮，自动化已停止。")
+            # 预存一张客户区缩略图，紧随其后的告警会带图归档。
+            try:
+                import feedback
+                feedback.stage_capture(_post_game_capture(), "结算界面")
+            except Exception:
+                pass
+            warn_print(message + "请确认炉石画面是否停在结算或奖励界面。")
+            _stop_automation_silent(f"⚠️ {message}")
+            raise SystemExit(0)
+        if pending and not quitting_flag:
+            try:
+                update_log_state()
+            except Exception as exc:
+                warn_print(f"补读对战结果失败：{exc}")
+            pending = not _settle_battle(state_at_end, generation)
+            if pending and cycle == 0:
+                warn_print("本局胜负尚未确认，暂不计入战绩。")
         if quitting_flag or stop_after_current_game:
             sys.exit(0)
 
         state = get_screen.get_state()
         if state in [FSM_CHOOSING_HERO, FSM_LEAVE_HS]:
+            _post_game_failed_generation = None
             return state
 
         if start_button_present():
@@ -2210,6 +2593,7 @@ def QuittingBattle():
             # 选卡组界面再读，这里不做任何停止/投降判断。
             click.run_hearthstone_action(click_post_game_start)
             info_print("结算界面已出现「开始」按钮，收尾完成。")
+            _post_game_failed_generation = None
             return FSM_CHOOSING_HERO
 
         click_post_game_point()
@@ -2219,6 +2603,7 @@ def QuittingBattle():
             warn_print(
                 f"结算界面超过 {_POST_GAME_MAX_CYCLES} 轮仍未出现「开始」按钮，"
                 "进入错误处理。")
+            _post_game_failed_generation = generation
             return FSM_ERROR
 
         time.sleep(_POST_GAME_CLICK_WAIT + random.random())
@@ -2307,6 +2692,35 @@ def HandleErrorAction():
     manual_controller.output("状态暂不可确认，等待后重新检测。")
     time.sleep(STATE_CHECK_INTERVAL)
     state = get_screen.get_state()
+    # 屏幕像素在结算界面常被误判成 BATTLING（那里既不是主菜单也不是换牌）。
+    # 以 Power.log 为准修正：对局已结束就回结算，换牌期回 ChoosingCard。
+    try:
+        update_log_state()
+    except Exception:
+        pass
+    # 收尾失败的保护放在屏幕状态判断之前：结算界面除了会被认成 BATTLING，
+    # 个别皮肤/动画下也可能命中换牌的灰色判定点（CHOOSING_CARD）。两种误判
+    # 都只会把流程送回 QuittingBattle 再来一轮，必须在同一世代直接停机。
+    if (log_state.available and log_state.is_end
+            and _post_game_failed_generation == log_state.game_generation
+            and state in (FSM_BATTLING, FSM_CHOOSING_CARD)):
+        message = ("结算界面已尝试收尾但仍未识别到「开始」按钮，"
+                   "自动化已停止。")
+        try:
+            import feedback
+            feedback.stage_capture(_post_game_capture(), "结算界面")
+        except Exception:
+            pass
+        warn_print(message + "请手动关闭结算界面后重新开始。")
+        _stop_automation_silent(f"⚠️ {message}")
+        raise SystemExit(0)
+    if state == FSM_BATTLING and log_state.available:
+        if log_state.is_end:
+            return FSM_QUITTING_BATTLE
+        if log_state.game_entity_id and log_state.game_num_turns_in_play > 0:
+            return FSM_BATTLING
+        if log_state.game_entity_id:
+            return FSM_CHOOSING_CARD
     known_states = {
         FSM_LEAVE_HS, FSM_MAIN_MENU, FSM_CHOOSING_HERO, FSM_MATCHING,
         FSM_CHOOSING_CARD, FSM_BATTLING, FSM_QUITTING_BATTLE,
@@ -2357,6 +2771,12 @@ def _initial_fsm_state():
         _start_milestone("初始状态=换牌（Power.log）")
         return FSM_CHOOSING_CARD
     state = get_screen.get_state()
+    # 结算界面像素识别会落到 BATTLING/ERROR：日志明确已结束就回结算收尾；
+    # 界面若是主菜单/选人则照屏幕走（避免重启后对着大厅点）。
+    if (log_state.game_entity_id != 0 and log_state.is_end
+            and state in (FSM_BATTLING, FSM_ERROR, FSM_QUITTING_BATTLE)):
+        _start_milestone("初始状态=结算收尾（Power.log 已结束）")
+        return FSM_QUITTING_BATTLE
     _start_milestone(f"初始状态={state or FSM_MAIN_MENU}（屏幕识别）")
     return state if state else FSM_MAIN_MENU
 

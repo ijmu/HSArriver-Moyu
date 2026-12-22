@@ -58,7 +58,8 @@ class RecommendationFlow:
                  consumed=None, post_action_delay=0.0,
                  post_action_pause=None,
                  hand_animation_delay=None,
-                 draw_extra_delay_per_card=0.0):
+                 draw_extra_delay_per_card=0.0,
+                 advisor=None):
         self.capture = capture
         self.reader = reader
         self.parser = parser
@@ -68,9 +69,9 @@ class RecommendationFlow:
         self.controller = controller
         self.sleep = sleep
         self.clock = clock
-        # Kept for constructor compatibility; result verification no longer
-        # waits for a timeout window, it checks once and retries immediately.
-        self.result_timeout = result_timeout
+        self.result_timeout = max(0.0, float(result_timeout))
+        self._pending_key = None
+        self._retry_after = 0.0
         self.stopped = stopped
         self.consumed = consumed or ConsumedActionStore()
         self.post_action_delay = post_action_delay
@@ -78,6 +79,8 @@ class RecommendationFlow:
         # 返回 True 表示已接管本次延时，就不再叠加固定的 post_action_delay。
         # 只有走到这里的“识别盒子意见并执行完”的对局动作才会触发它。
         self.post_action_pause = post_action_pause
+        # 外部大模型顾问（可选）：只观察，不参与执行。默认 None = 完全关闭。
+        self.advisor = advisor
         # 挂点是否接受 action_kind（新挂点会据此决定“看手牌”还是“看场面”）。
         self._pause_takes_action_kind = (
             post_action_pause is not None
@@ -167,6 +170,19 @@ class RecommendationFlow:
             if not validation.accepted:
                 return FlowStepResult(FlowStepStatus.RETRY, validation.code)
             adapted, key = validation.value
+            # 外部大模型顾问：每个我方回合只看一次，后台线程发包；这里只入队，
+            # 不等待、不抛出，模型挂了也不会影响出牌。
+            if self.advisor is not None:
+                try:
+                    self.advisor.observe(
+                        fresh_state, proposed.normalized_instruction,
+                        raw_text, turn=proposed.turn_number)
+                except Exception:
+                    pass
+            if self._pending_key == key and self.clock() < self._retry_after:
+                return FlowStepResult(FlowStepStatus.OBSERVE, "waiting_result")
+            if self.stopped():
+                return FlowStepResult(FlowStepStatus.OBSERVE, "stopped")
             print("[执行] 开始点击。")
             result = self.controller.execute(adapted.manual_action, fresh_state)
             if not result.executed or result.recovery_needed:
@@ -175,6 +191,11 @@ class RecommendationFlow:
             # 本回合已经动过手：之后再出现的手牌增加都是“操作触发的抽牌”，
             # 不能再当成回合开始那张免费的。
             self._acted_this_turn = True
+            # 即使后续截图或读日志抛错，也不能立刻重放相同指令。
+            self._pending_key = key
+            # 未确认时先等 3 秒再允许重放同一指令：动画和日志落盘都有延迟，
+            # 过早重击会出现“同一操作点两次”。
+            self._retry_after = self.clock() + min(max(self.result_timeout, 2.5), 3.0)
             # 操作结束后延时再开始下一轮截图+OCR（盒子更新面板留时间）。
             # 通过 controller.output 推送延时行，让浮窗底部计时表显示该延时。
             # 「活人感」开启时由 post_action_pause 接管（随机 0.5~3s + 鼠标悬停），
@@ -207,6 +228,8 @@ class RecommendationFlow:
             verified = self._verify_result(
                 proposed, adapted, current_frame,
                 fresh_state, fresh_revision)
+            if verified != ResultStatus.RETRY:
+                self._pending_key = None
             if verified == ResultStatus.COMPLETED:
                 self.consumed.mark_consumed(key)
                 return FlowStepResult(FlowStepStatus.EXECUTED)
@@ -327,14 +350,7 @@ class RecommendationFlow:
 
     def _verify_result(self, proposed, adapted, before_frame, before_state,
                        before_revision):
-        """Check the result once right after executing; no timeout waiting.
-
-        A changed recommendation text confirms completion. A discover
-        action or a satisfied log postcondition waits for the next
-        recommendation. Anything else returns RETRY immediately so the
-        caller re-executes the same action with fresh evidence instead of
-        waiting for a result window.
-        """
+        """先查面板和日志。未确认时只补读日志，避免动画期间重复点击。"""
         before_instruction = proposed.normalized_instruction
         after_state, after_revision = self.state_supplier()
         log_changed = (after_revision > before_revision
@@ -375,6 +391,23 @@ class RecommendationFlow:
             return ResultStatus.WAITING_RECOMMENDATION
         if log_changed:
             return ResultStatus.WAITING_RECOMMENDATION
+        # 限制轮询次数和总时长，不让日志停滞阻塞回合。
+        deadline = self.clock() + min(0.6, self.result_timeout)
+        for _ in range(6):
+            remaining = deadline - self.clock()
+            if self.stopped() or remaining <= 0:
+                break
+            self.sleep(min(0.1, remaining))
+            if self.stopped():
+                break
+            state, revision = self.state_supplier()
+            if (getattr(state, "is_end", False) or not state.is_my_turn
+                    or state.game_num_turns_in_play != proposed.turn_number):
+                return ResultStatus.COMPLETED
+            if revision > before_revision and self._postcondition(
+                    adapted.postcondition, before_state, state,
+                    adapted.source_entity_id, adapted.target_entity_id):
+                return ResultStatus.WAITING_RECOMMENDATION
         return ResultStatus.RETRY
 
     def _clear_waiting(self):

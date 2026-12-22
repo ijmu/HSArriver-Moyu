@@ -6,7 +6,9 @@ from src.ocr.preprocess import iter_preprocess_recommendation
 
 
 class OcrRejectedError(RuntimeError):
-    pass
+    def __init__(self, code, diagnostics=None):
+        super().__init__(code)
+        self.diagnostics = diagnostics or {}
 
 
 class StableRecommendationReader:
@@ -28,6 +30,63 @@ class StableRecommendationReader:
         # identical OCR output, so a frame whose exact hash was already
         # recognized can skip the (expensive) inference entirely.
         self._cache = {} if cache is None else cache
+        self.clear_diagnostics()
+
+    def clear_diagnostics(self):
+        self.last_diagnostics = {}
+        self.last_roi = None
+
+    def _read_candidate(self, frame, roi_supplier, *, need_cached_roi=True):
+        evidence = self._cached(frame)
+        if evidence is not None and not need_cached_roi:
+            self._record_candidate(evidence, evidence, cached=True)
+            return evidence
+        roi = roi_supplier(frame)
+        self.last_roi = roi
+        self.last_diagnostics.update(
+            frame_id=frame.frame_id,
+            roi=list(getattr(frame, "recommendation_roi", ()) or ()),
+            client_size=getattr(frame, "client_size", None),
+            roi_shape=list(getattr(roi, "shape", ())),
+            min_confidence=self.config.min_ocr_confidence,
+        )
+        if evidence is not None:
+            self._record_candidate(evidence, evidence, cached=True)
+            return evidence
+        evidence = self._recognize_roi(roi, frame.frame_id, self._client_upscale(frame))
+        frame_hash = getattr(frame, "exact_hash", None)
+        if evidence is not None and frame_hash:
+            self._cache[frame_hash] = evidence
+        return evidence
+
+    def _record_candidate(self, raw, action, cached=False):
+        reason = ""
+        if not (raw.normalized_text or "").strip():
+            reason = "empty_ocr"
+        elif not action.normalized_text:
+            reason = "filtered_text"
+            if self.required_headers:
+                scores = [line.confidence for line in raw.lines
+                          if line.text.strip() in self.required_headers]
+                if not scores:
+                    reason = "missing_header"
+                elif max(scores) < self.config.min_ocr_confidence:
+                    reason = "low_header_confidence"
+        elif action.confidence < self.config.min_ocr_confidence:
+            reason = "low_confidence"
+        self.last_diagnostics.setdefault("candidates", []).append({
+            "frame_id": raw.frame_id, "backend": raw.backend,
+            "preprocessing": raw.preprocessing, "cached": cached,
+            "raw_text": (raw.normalized_text or "")[:1024],
+            "lines": [{"text": line.text[:256], "confidence": float(line.confidence)}
+                      for line in raw.lines[:24]],
+            "normalized_text": action.normalized_text[:1024],
+            "confidence": float(action.confidence), "reason": reason,
+        })
+
+    def _reject(self, code):
+        self.last_diagnostics["code"] = code
+        raise OcrRejectedError(code, self.last_diagnostics)
 
     def _cached(self, frame):
         """Reuse the OCR result for an unchanged panel, or None on miss."""
@@ -50,18 +109,13 @@ class StableRecommendationReader:
     def read(self, frame_supplier, roi_supplier):
         previous_text = None
         stable_count = 0
-        latest = None
+        self.clear_diagnostics()
         for attempt in range(self.config.max_attempts):
+            self.last_roi = None
             frame = frame_supplier()
-            roi = roi_supplier(frame)
-            evidence = self._cached(frame)
-            if evidence is None:
-                evidence = self._recognize_roi(
-                    roi, frame.frame_id, self._client_upscale(frame)
-                )
-                frame_hash = getattr(frame, "exact_hash", None)
-                if evidence is not None and frame_hash:
-                    self._cache[frame_hash] = evidence
+            evidence = self._read_candidate(frame, roi_supplier)
+            self.last_diagnostics.update(attempts=attempt + 1, stable_count=0,
+                                         stable_frames=self.config.stable_frames)
             if evidence is None:
                 previous_text = None
                 stable_count = 0
@@ -72,27 +126,29 @@ class StableRecommendationReader:
             if evidence.confidence >= self.config.min_ocr_confidence and text:
                 stable_count = stable_count + 1 if text == previous_text else 1
                 previous_text = text
-                latest = evidence
+                self.last_diagnostics["stable_count"] = stable_count
                 if stable_count >= self.config.stable_frames:
-                    return latest
+                    return evidence
             else:
                 previous_text = None
                 stable_count = 0
             if attempt + 1 < self.config.max_attempts:
                 self.sleep(self.config.retry_interval_seconds)
-        raise OcrRejectedError("recommendation_not_stable")
+        candidates = self.last_diagnostics.get("candidates") or []
+        if candidates and all(
+                str(item.get("reason") or "") == "filtered_text"
+                for item in candidates):
+            # 面板只读到盒子说明、玩家名、职业等非推荐文字：不是 OCR 抖动，
+            # 单独报“面板暂无内容”，避免用户去调置信度阈值。
+            self._reject("recommendation_panel_empty")
+        self._reject("recommendation_not_stable")
 
     def read_frame(self, frame, roi_supplier):
-        evidence = self._cached(frame)
+        self.clear_diagnostics()
+        # 单帧复核命中缓存时仍跳过裁图。
+        evidence = self._read_candidate(frame, roi_supplier, need_cached_roi=False)
         if evidence is None:
-            evidence = self._recognize_roi(
-                roi_supplier(frame), frame.frame_id, self._client_upscale(frame)
-            )
-            frame_hash = getattr(frame, "exact_hash", None)
-            if evidence is not None and frame_hash:
-                self._cache[frame_hash] = evidence
-        if evidence is None:
-            raise OcrRejectedError("recommendation_not_confident")
+            self._reject("recommendation_not_confident")
         return evidence
 
     def _client_upscale(self, frame):
@@ -122,8 +178,9 @@ class StableRecommendationReader:
 
     def _recognize_roi(self, roi, frame_id, scale: float = 1.0):
         for candidate_name, candidate in iter_preprocess_recommendation(roi, scale):
-            evidence = self.backend.recognize(candidate, frame_id, candidate_name)
-            evidence = self._action_evidence(evidence)
+            raw = self.backend.recognize(candidate, frame_id, candidate_name)
+            evidence = self._action_evidence(raw)
+            self._record_candidate(raw, evidence)
             if (
                 evidence.confidence >= self.config.min_ocr_confidence
                 and evidence.normalized_text

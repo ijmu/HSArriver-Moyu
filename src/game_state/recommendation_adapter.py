@@ -148,8 +148,28 @@ def adapt_action(proposed, state):
             # 让你选自己的随从/手牌（对方版本由 SELECT_TARGET 处理）。只有能
             # 靠卡名唯一确认才点，判不出就明确报错重试，绝不乱点一个随从。
             return _adapt_choice_target_only(proposed, state)
-        if (proposed.source is None
-                or proposed.source.kind != "discover_slot"
+        if proposed.source is None:
+            # 通用选择面板「选择卡牌 / 恩佐斯的大军」：盒子没给号位，只给
+            # 选项名。用日志里的选项卡牌 ID/名字反查 0 基下标；同名多个
+            # 就拒绝重试，绝不猜一个选项点下去。
+            choice_index = _general_choice_index_by_name(
+                state, getattr(proposed, "choice_name", None))
+            if choice_index is None or not 0 <= choice_index < choice_count:
+                raise RecommendationStateError(
+                    "discover_choice_name_unresolved")
+            print(f"[推荐] 通用选择：{proposed.choice_name} → "
+                  f"{choice_index + 1}号位")
+            target, target_id = _discover_target(proposed, state)
+            parent_entity_id, choice_entity_id = _discover_choice_identity(
+                proposed, state, choice_index)
+            return AdaptedAction(
+                DiscoverChoiceAction(
+                    choice_index, choice_count,
+                    target=target,
+                    choice_entity_id=choice_entity_id,
+                    choice_parent_entity_id=parent_entity_id),
+                None, target_id, "choice_resolved")
+        if (proposed.source.kind != "discover_slot"
                 or proposed.source.owner != "friendly"
                 or not 1 <= proposed.source.index <= choice_count):
             raise RecommendationStateError("discover_slot_out_of_range")
@@ -319,6 +339,37 @@ def _discover_target(proposed, state):
         raise RecommendationStateError("target_not_minion")
     entity_id = getattr(entry.entity, "entity_id", None)
     return Target(side, "minion", entry.collection_index, entity_id), entity_id
+
+
+def _general_choice_index_by_name(state, name):
+    """按盒子给的选项名，在通用选择/发现面板里找 0 基下标。
+
+    只认唯一命中：同名出现两次（或父选项与通用选项各命中一次）就返回 None，
+    宁可重试也不猜。卡名来自本地 cards.json，不联网。
+    """
+    if not name:
+        return None
+    found = set()
+    for index, card_id in (getattr(state, "general_choice_cards", {}) or {}).items():
+        try:
+            index = int(index)
+        except (TypeError, ValueError):
+            continue
+        if _name_matches(name, _card_name_of(state, card_id)):
+            found.add(index)
+    for option in (getattr(state, "power_options", {}) or {}).values():
+        for index, choice in (option.get("choices") or {}).items():
+            try:
+                index = int(index)
+            except (TypeError, ValueError):
+                continue
+            if (_name_matches(name, choice.get("name"))
+                    or _name_matches(
+                        name, _card_name_of(state, choice.get("card_id")))):
+                found.add(index)
+    if len(found) == 1:
+        return found.pop()
+    return None
 
 
 def _discover_choice_identity(proposed, state, choice_index):

@@ -58,9 +58,14 @@ def _default_process_checker() -> bool:
             (process.info.get("name") or "").lower()
             for process in psutil.process_iter(["name"])
         }
-        return "hearthstone.exe" in names and "hsang.exe" in names
-    except Exception:
-        return False
+    except Exception as exc:
+        raise CaptureEnvironmentError(
+            f"process_query_failed:{type(exc).__name__}"
+        ) from exc
+    missing = [name for name in ("hearthstone.exe", "hsang.exe") if name not in names]
+    if missing:
+        raise CaptureEnvironmentError("required_process_missing:" + ",".join(missing))
+    return True
 
 
 def _default_window_reader() -> tuple[int, bool, Optional[tuple[int, int]]]:
@@ -162,7 +167,15 @@ class DesktopCapture:
         return self.from_array(pixels, validate_environment=False)
 
     def capture(self, ocr_panel_ok: bool = False) -> FrameEvidence:
-        if not self.process_checker():
+        try:
+            present = self.process_checker()
+        except CaptureEnvironmentError:
+            raise
+        except Exception as exc:
+            raise CaptureEnvironmentError(
+                f"process_query_failed:{type(exc).__name__}"
+            ) from exc
+        if not present:
             raise CaptureEnvironmentError("required_process_missing")
         hwnd, foreground, client_size = _unpack_window_reader(
             self.window_reader())
@@ -260,13 +273,30 @@ class DesktopCapture:
 
     @staticmethod
     def _panel_is_visible(roi: np.ndarray) -> bool:
-        if roi.size == 0 or float(np.std(roi)) < 8.0:
+        if roi.size == 0:
+            return False
+        # 截屏可能被 DimScreen 之类的护眼/调暗工具整体压暗（夜间实测整块 ROI
+        # 最亮只有 26，原始标准差 2.5，旧阈值 8 会误判成"面板不在"，于是每条
+        # 推荐都被 recommendation_panel 拒绝、一步都不点）。先看原图对比度；
+        # 不够亮时按峰值归一化再算一次——调暗只缩亮度，不改变画面结构。
+        contrast = float(np.std(roi))
+        if contrast < 8.0:
+            peak = float(np.max(roi))
+            if peak > 0:
+                contrast *= min(255.0 / peak, 10.0)
+        if contrast < 8.0:
             return False
         # HSAng uses a dark red header at the top of this fixed panel.
+        # 红色判定用原始像素：红/绿/蓝比例不受整体调暗影响。
         header = roi[:45]
         b, g, r = cv2.split(header)
         red_dark = (r > g * 1.25) & (r > b * 1.15) & (r < 140)
-        return float(np.mean(red_dark)) > 0.08
+        if float(np.mean(red_dark)) <= 0.08:
+            return False
+        # 调暗后对噪点做归一化会放大随机像素，单看总占比容易把纯噪声当成
+        # 面板。真实的盒子上沿是一条连续的暗红标题栏：至少要有三成行“过半
+        # 像素是暗红”，随机噪点这一项接近 0。
+        return float(np.mean(red_dark.mean(axis=1) > 0.5)) > 0.3
 
     @staticmethod
     def _perceptual_hash(roi: np.ndarray) -> str:

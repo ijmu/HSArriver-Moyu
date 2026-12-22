@@ -75,8 +75,10 @@ class LivenessStopTests(unittest.TestCase):
         self.assertIsNone(FSM_action._liveness_alert)
 
     def test_in_game_state_is_passed_to_the_monitor(self):
+        # 结算阶段 Power.log 不再写入，不能按“对局中”判停滞（否则结算停住
+        # 会被误报为炉石无响应）；结算另有 60 秒超时保护。
         for state, expected in (("Battling", True), ("Choosing Card", True),
-                                ("Quitting Battle", True), ("Main Menu", False),
+                                ("Quitting Battle", False), ("Main Menu", False),
                                 ("Match Opponent", False), ("", False)):
             _event, monitor, _logs = self._run([], state=state)
             self.assertEqual(expected, monitor.calls[-1]["in_game"], state)

@@ -62,6 +62,62 @@ class FeedbackTests(unittest.TestCase):
         cfg.update(over)
         return patch.object(feedback, "_settings", lambda: cfg)
 
+    def test_mulligan_attempt_keeps_only_the_matching_crop(self):
+        import cv2
+        import numpy as np
+        from unittest.mock import Mock
+
+        panel = np.full((28, 12, 3), 83, dtype=np.uint8)
+        button = np.full((4, 9, 3), 61, dtype=np.uint8)
+        code = "OcrRejectedError:recommendation_not_stable"
+        reader = Mock(last_roi=panel, last_diagnostics={"candidates": [{"raw_text": "替换"}]})
+        feedback.set_async(True)
+        self.addCleanup(feedback.set_async, False)
+        with self._settings(retry_threshold=2):
+            self.assertIsNone(feedback.note_mulligan_attempt(code, reader=reader, confirm_roi=button))
+            feedback.note_event(battle_record.classify("换牌推荐暂不可执行，继续重试：" + code),
+                                {"phase": "换牌"})
+            self.assertEqual([], feedback.incidents())
+            first = feedback.note_mulligan_attempt(code, reader=reader, confirm_roi=button)
+            self.assertIsNone(feedback.note_mulligan_attempt(code, reader=reader))
+            for _ in range(2):
+                second = feedback.note_mulligan_attempt("confirm_absent", reader=reader,
+                                                        confirm_roi=button)
+            self.assertTrue(feedback.wait_idle())
+        self.assertEqual(2, feedback.shot_count())
+        self.assertEqual([], self.calls)
+        self.assertEqual(code, first["code"])
+        self.assertNotIn("ocr", second)
+        self.assertEqual(5, reader.clear_diagnostics.call_count)
+        for item, expected in ((first, panel), (second, button)):
+            path = feedback._archive_dir() / item["screenshots"][0]
+            saved = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+            np.testing.assert_array_equal(saved, expected)
+            metadata = json.loads((path.parent / feedback.ERROR_JSON_NAME).read_text(encoding="utf8"))
+            self.assertEqual(item, metadata)
+        self.assertIn("替换", feedback.build_report_text(feedback.incidents()))
+
+    def test_mulligan_missing_roi_never_falls_back_and_success_resets(self):
+        with self._settings(retry_threshold=2):
+            feedback.note_mulligan_attempt("confirm_unknown")
+            feedback.note_mulligan_attempt("confirmed")
+            self.assertIsNone(feedback.note_mulligan_attempt("confirm_unknown"))
+            item = feedback.note_mulligan_attempt("confirm_unknown")
+            self.assertEqual("roi_unavailable", item["capture_skipped"])
+            error = feedback.note_mulligan_attempt("uncertain:click_failed")
+            self.assertEqual("uncertain:click_failed", error["code"])
+            self.assertIn("uncertain:click_failed", feedback.build_report_text([error]))
+        self.assertEqual([], self.calls)
+
+    def test_no_stale_context_or_retry_count_from_previous_turn(self):
+        ctx = {"phase": "我方出牌", "turn": 7, "instruction": "旧推荐", "raw": ["旧原文"]}
+        with self._settings(retry_threshold=2):
+            feedback.note_event(retry_info(), ctx)
+            ctx["phase"] = "换牌"
+            self.assertIsNone(feedback.note_event(retry_info(), ctx))
+            item = feedback.note_event(retry_info(), ctx)
+        self.assertEqual((None, "", []), (item["turn"], item["instruction"], item["raw"]))
+
     def test_retry_below_threshold_records_nothing(self):
         with self._settings():
             self.assertIsNone(feedback.note_event(retry_info(), now=1.0))
@@ -469,6 +525,18 @@ class ArchiveTests(unittest.TestCase):
             self.assertEqual([], self._folders())  # 未达阈值不建
             feedback.note_event(retry_info(), now=1_766_000_002.0)
         self.assertEqual(1, len(self._folders()))  # 达阈值建一份
+
+    def test_same_second_restart_excludes_old_screenshot(self):
+        with self._settings():
+            first = feedback.note_event(error_info("old"), {"phase": "我方出牌"}, now=123)
+            feedback.reset(session_stamp="20260101_010101")
+            second = feedback.note_event(error_info("new"), {"phase": "换牌"}, now=123)
+        self.assertNotEqual(first["folder"], second["folder"])
+        result = feedback.export_bundle(dst=self.tmp / "same-second.zip")
+        self.assertTrue(result["ok"], result.get("error"))
+        with zipfile.ZipFile(result["path"]) as zf:
+            self.assertFalse(any(name.endswith(".png") for name in zf.namelist()))
+            self.assertEqual(1, sum(name.endswith(feedback.ERROR_JSON_NAME) for name in zf.namelist()))
 
     def test_export_includes_only_current_run(self):
         with self._settings():

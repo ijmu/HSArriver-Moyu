@@ -7,6 +7,7 @@ import time
 
 class MulliganStatus(str, Enum):
     CONFIRMED = "confirmed"
+    UNCERTAIN = "uncertain"
     CONCEDE = "concede"
 
 
@@ -43,10 +44,24 @@ class MulliganFlow:
         self.action_context = action_context
 
     def run(self):
+        started = False
+
+        def interrupted():
+            status = MulliganStatus.UNCERTAIN if started else MulliganStatus.CONCEDE
+            return MulliganResult(status, diagnostics="stopped")
+
         try:
+            if self.stopped():
+                return interrupted()
             initial = self.state_supplier()
+            if self.stopped():
+                return interrupted()
             action = self.action_supplier()
+            if self.stopped():
+                return interrupted()
             current_action = self.action_supplier()
+            if self.stopped():
+                return interrupted()
             fresh = self.state_supplier()
             if self.stopped():
                 return MulliganResult(MulliganStatus.CONCEDE,
@@ -75,30 +90,36 @@ class MulliganFlow:
                     for index in selected):
                 return MulliganResult(MulliganStatus.CONCEDE,
                                       diagnostics="mulligan_slot_invalid")
-            # 前置门：确认按钮在场才执行换牌。按钮不在 → 说明面板未就绪
-            # 或已提交，交给外层继续轮询，不盲目点击。
-            if self.confirm_ready is not None and not self.confirm_ready():
-                return MulliganResult(
-                    MulliganStatus.CONCEDE,
-                    diagnostics="confirm_button_absent")
             delay = self.retry_delay if self._delay_done else self.first_delay
             if delay > 0:
                 print(f"已识别换牌建议，等待 {delay:.0f}s 后执行……")
                 self.sleep(delay)
             self._delay_done = True
+            if self.stopped():
+                return interrupted()
+            # OCR 和延时期间面板可能已关闭。只有明确识别到按钮才允许点击。
+            if self.confirm_ready is not None:
+                ready = self.confirm_ready()
+                if ready is not True:
+                    reason = "confirm_button_unknown" if ready is None else "confirm_button_absent"
+                    return MulliganResult(MulliganStatus.CONCEDE, diagnostics=reason)
+            if self.stopped():
+                return interrupted()
             with self.action_context():
                 for index in selected:
+                    if self.stopped():
+                        return interrupted()
+                    started = True
                     self.executor.replace_starting_card(index, count)
+                if self.stopped():
+                    return interrupted()
+                started = True
                 self.executor.commit_choose_card()
             return MulliganResult(MulliganStatus.CONFIRMED, selected)
         except Exception as exc:
-            try:
-                self.executor.cancel_click()
-            except Exception:
-                pass
-            return MulliganResult(
-                MulliganStatus.CONCEDE,
-                diagnostics=f"{type(exc).__name__}:{exc}")
+            # 输入异常可能发生在系统已收到点击之后，禁止重放或补发取消点击。
+            status = MulliganStatus.UNCERTAIN if started else MulliganStatus.CONCEDE
+            return MulliganResult(status, diagnostics=f"{type(exc).__name__}:{exc}")
 
     def reset_delay(self):
         """每局换牌开始时调用：首次用 ready_delay，重试用 retry_delay。"""

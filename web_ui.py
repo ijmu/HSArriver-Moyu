@@ -34,6 +34,7 @@ if log_overlay is not None:
 import json
 import os
 import platform
+import re
 import secrets
 import subprocess
 import sys
@@ -68,6 +69,22 @@ RUNTIME_LOG = script_logs.RUNTIME_LOG
 # 每条日志行都做两件事：收进 battle_record（按回合/推荐分块，落 JSONL）+ 更新
 # “当前回合/阶段/推荐”上下文；命中重试/报错就交给 feedback（达阈值自动截图）。
 _battle_ctx: dict = {}
+# 同一秒内同一条告警会从 error_print 和浮窗输出各写一次；按规范化文本合并，
+# 避免错误归档重复建文件夹（线上出现过同一秒两个完全相同的存档）。
+_last_battle_event = {"signature": "", "at": 0.0}
+
+
+def _battle_event_signature(msg: str) -> str:
+    """去掉 [SYS]/[12:00:00 INFO] 之类前缀，用于识别重复告警。"""
+    text = str(msg or "").strip()
+    pattern = (r"^\[(?:\d{2}:\d{2}:\d{2}\s+)?"
+               r"(?:SYS|INFO|WARN|ERROR|DEBUG)\]\s*")
+    for _ in range(3):
+        stripped = re.sub(pattern, "", text)
+        if stripped == text:
+            break
+        text = stripped
+    return text
 _battle_appender = battle_record.AutoAppender()
 _battle_flush_lock = threading.Lock()
 _APP_LABEL = f"{version.NAME} {version.version_label()}"
@@ -92,6 +109,7 @@ def _begin_battle_session() -> str:
     stamp = battle_record.session_stamp()
     feedback.reset(session_stamp=stamp)
     _battle_ctx.clear()
+    _last_battle_event.update(signature="", at=0.0)
     try:
         _battle_appender.reset()
     except Exception:
@@ -118,6 +136,20 @@ def _record_battle(level: str, msg: str) -> None:
         info = battle_record.classify(msg, level)
         battle_record.record(level, msg)
         kind = info.get("kind")
+        if kind in ("retry", "error", "warn"):
+            signature = _battle_event_signature(msg)
+            now = time.time()
+            if (signature == _last_battle_event["signature"]
+                    and now - _last_battle_event["at"] < 2.0):
+                return
+            _last_battle_event["signature"] = signature
+            _last_battle_event["at"] = now
+        if kind in ("turn", "phase") and info.get(kind) != _battle_ctx.get(kind):
+            _battle_ctx.pop("instruction", None)
+            _battle_ctx.pop("raw", None)
+            if kind == "phase":
+                _battle_ctx.pop("turn", None)
+            feedback.mark_success()
         if kind == "turn":
             _battle_ctx["turn"] = info.get("turn")
             _flush_battle_blocks()
@@ -1356,6 +1388,11 @@ def api_save_config(body: dict):
         if CTRL.automation_thread is not None and not _hot_requested(body):
             return {"ok": False, "error": "自动化运行中，请先停止后再修改配置。"}
         cfg = load_config()
+        # CLI 允许单独更新一个字段，只有显式传空值才清空。
+        if "name" not in body:
+            name = cfg.get("name", "")
+        if "log_root" not in body:
+            log_root = cfg.get("log_root", "")
         cfg["name"] = name
         cfg["log_root"] = log_root
         save_config(cfg)

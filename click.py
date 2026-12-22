@@ -125,12 +125,161 @@ HAND_HOVER_Y = 1000          # 手牌卡面所在高度（与 choose_card 用的
 HAND_HOVER_SIZES = (3, 8)    # 手牌张数未知，按常见张数取卡位
 
 
+# 对局内“自然待命区”：不是屏幕角落，而是玩家看牌时手会停的地方。
+# 旧版只有四个边角（左上/左下/右下），挂机时看起来像脚本把鼠标甩到角落；
+# 现在只保留场面中部、双方英雄、手牌上方和半场空隙，不再停在牌库/左上/右下角。
+# 坐标仍是 1920×1080 客户区；运行时按客户区映射换算，越界/被浮窗盖住的点
+# 会被 point_targets_hearthstone 过滤掉。
+_TURN_PARK_BOXES = (
+    (760, 470, 1160, 545),    # 中场空隙：看双方随从
+    (560, 330, 800, 720),     # 左侧场面
+    (1120, 330, 1500, 720),   # 右侧场面
+    (620, 940, 1300, 1030),   # 自己手牌上方
+    (820, 800, 1100, 880),    # 自己英雄
+    (760, 160, 1160, 250),    # 对手英雄
+    (760, 700, 1160, 780),    # 自己半场空隙
+)
+_turn_park = None
+# 上一回合停过的区域：下一回合换一个，避免连续两回合都停在同一个地方。
+_last_turn_park_box = None
+
+
+def _glide_to(mouse, target, hwnd):
+    """把指针分段移到 target（只移动、不点击）；焦点不在炉石就放弃。
+
+    真人不会瞬移：4~7 个小步、约 0.1~0.2 秒滑过去，比直接 position 赋值自然。
+    测试里的假鼠标 position 读不到坐标时退回一次赋值，行为与旧版一致。
+    """
+    try:
+        start = mouse.position
+    except Exception:
+        start = None
+    if not (isinstance(start, (tuple, list)) and len(start) == 2):
+        if win32gui.GetForegroundWindow() != hwnd:
+            return False
+        mouse.position = target
+        return True
+    # 已经停在待命点（每个动作结束都会回到这里）：一下赋值即可，不再滑一次。
+    if abs(start[0] - target[0]) <= 2 and abs(start[1] - target[1]) <= 2:
+        mouse.position = target
+        return True
+    steps = random.randint(4, 7)
+    for step in range(1, steps + 1):
+        if win32gui.GetForegroundWindow() != hwnd:
+            return False
+        ratio = step / steps
+        eased = 1 - (1 - ratio) ** 2
+        x = int(round(start[0] + (target[0] - start[0]) * eased))
+        y = int(round(start[1] + (target[1] - start[1]) * eased))
+        mouse.position = (x, y)
+        time.sleep(random.uniform(0.015, 0.035))
+    return True
+
+
+class _TurnPark:
+    def __init__(self, config, active, stopped, label="回合等待"):
+        self.active = active
+        self.stopped = stopped
+        self.point = None
+        self.config = config
+        self.label = label
+        self.reported = False
+        self.box = None
+
+    def candidates(self):
+        if self.point is not None:
+            yield self.point
+            return
+        from screen_regions import calibration_targets
+        boxes = [target["box"] for target in calibration_targets(self.config)]
+        ordered = list(random.sample(
+            _TURN_PARK_BOXES, len(_TURN_PARK_BOXES)))
+        if _last_turn_park_box in ordered and len(ordered) > 1:
+            # 从上一个区域的下一块开始，避免连续两回合停在同一个区域。
+            start = ordered.index(_last_turn_park_box) + 1
+            ordered = ordered[start:] + ordered[:start]
+        for box in ordered:
+            left, top, right, bottom = box
+            self.box = box
+            for _ in range(4):
+                # 取两次随机数的平均，向区域中心收一点；避免总是贴着框边。
+                x = (random.randint(left, right)
+                     + random.randint(left, right)) // 2
+                y = (random.randint(top, bottom)
+                     + random.randint(top, bottom)) // 2
+                if not any(l - 12 <= x <= r + 12 and t - 12 <= y <= b + 12
+                           for l, t, r, b in boxes):
+                    yield x, y
+
+    def _report(self, text):
+        """每回合只报一次实际停留结果，方便核对随机位置是否生效。"""
+        if self.reported:
+            return
+        self.reported = True
+        try:
+            sys_print(f"[鼠标] {text}")
+        except Exception:
+            pass
+
+    def move(self, mouse=None):
+        global _last_turn_park_box
+        if self.stopped() or not self.active():
+            return
+        try:
+            hwnd = get_HS_hwnd()
+            if not hwnd or win32gui.GetForegroundWindow() != hwnd or win32gui.IsIconic(hwnd):
+                self._report(f"{self.label}：窗口不在前台，跳过随机停留")
+                return
+            mapping = _display_mapping(hwnd, force=True)
+            if mapping is None or mapping.hwnd != hwnd:
+                self._report(f"{self.label}：缺少窗口坐标，跳过随机停留")
+                return
+            left, top, right, bottom = mapping.client_box
+            for point in self.candidates():
+                x, y = _to_screen(*point, mapping)
+                if not (left <= x < right and top <= y < bottom):
+                    continue
+                if not point_targets_hearthstone(x, y, hwnd):
+                    continue
+                if mouse is None:
+                    mouse = Controller()
+                if win32gui.GetForegroundWindow() != hwnd or not self.active() or self.stopped():
+                    return
+                if not _glide_to(mouse, (x, y), hwnd):
+                    return
+                self.point = point
+                _last_turn_park_box = self.box
+                self._report(
+                    f"{self.label}：等待位置 客户区({point[0]}, {point[1]})"
+                    f" 屏幕({x}, {y})")
+                return
+        except (pywintypes.error, OSError):
+            # 窗口可能在检查期间关闭；不回退到未经校验的坐标。
+            return
+
+
+def begin_turn_park(config, active, stopped, label="回合等待"):
+    global _turn_park
+    _turn_park = _TurnPark(config, active, stopped, label)
+    _turn_park.move()
+
+
+def clear_turn_park():
+    global _turn_park
+    _turn_park = None
+
+
 def center_mouse(mouse=None):
     """Move the pointer to the neutral reset point without clicking.
 
     MOUSE_RESET_POS 是客户区相对坐标（基准 1920×1080），这里换算成屏幕坐标；
     炉石没开、拿不到客户区映射时原样使用（与改造前一致）。
     """
+    park = _turn_park
+    if park is not None:
+        if park.active():
+            return park.move(mouse)
+        clear_turn_park()
     if mouse is None:
         mouse = Controller()
     mouse.position = _to_screen(MOUSE_RESET_POS[0], MOUSE_RESET_POS[1],
@@ -251,15 +400,18 @@ def run_hearthstone_action(action):
         return action()
 
 
-def _send_physical_click(mouse, x, y, button):
+def _send_physical_click(mouse, x, y, button, settle=0.0):
     mouse.position = (x, y)
-    rand_sleep(0.1)
+    # settle：鼠标进入手牌区后，炉石会把整把牌扇抬起/展开（约 0.2~0.3s）。
+    # 手牌点击必须等展开完成再按下：10 张满手牌时最左边那张在动画中途还在
+    # 第二张的位置，0.1s 就按下会选中第二张。
+    rand_sleep(0.1 + max(0.0, settle))
     mouse.press(button)
     rand_sleep(0.1)
     mouse.release(button)
 
 
-def click_button(x, y, button, require_hearthstone=True):
+def click_button(x, y, button, require_hearthstone=True, settle=0.0):
     """在**屏幕坐标** (x, y) 上按下/松开按钮。
 
     这是"屏幕坐标出口"：调用方传进来的必须已经是屏幕坐标。客户区相对坐标
@@ -280,10 +432,10 @@ def click_button(x, y, button, require_hearthstone=True):
         _send_physical_click(
             mouse, activate_x, activate_y, Button.right)
         rand_sleep(0.25)
-    _send_physical_click(mouse, x, y, button)
+    _send_physical_click(mouse, x, y, button, settle=settle)
 
 
-def left_click(x, y, require_hearthstone=True, mapping=None):
+def left_click(x, y, require_hearthstone=True, mapping=None, settle=0.0):
     """点客户区相对坐标 (x, y)（基准 1920×1080）。
 
     抖动在**客户区相对坐标**里做：±2px 的拟人幅度不随窗口缩放变化。
@@ -293,7 +445,7 @@ def left_click(x, y, require_hearthstone=True, mapping=None):
     x += random.randint(-2, 3)
     y += random.randint(-2, 3)
     x, y = _to_screen(x, y, mapping if mapping is not None else _display_mapping())
-    click_button(x, y, Button.left, require_hearthstone)
+    click_button(x, y, Button.left, require_hearthstone, settle=settle)
 
 
 def right_click(x, y, require_hearthstone=True, mapping=None):
@@ -350,8 +502,15 @@ HAND_CARD_X = [
     [660, 733, 810, 885, 965, 1040, 1120],  # 7
     [650, 720, 785, 855, 925, 995, 1060, 1130],  # 8
     [650, 710, 765, 825, 880, 950, 1010, 1070, 1140],  # 9
-    [647, 700, 750, 800, 860, 910, 970, 1020, 1070, 1120]  # 10
+    # 10 张满手牌：展开后 1 号位的可点区只有 ~50px 宽，原 647 贴着和第二张
+    # 的交界，往中间收 17px；其余卡位保持原表。
+    [630, 700, 750, 800, 860, 910, 970, 1020, 1070, 1120]  # 10
 ]
+
+# 手牌点击前等牌扇展开的时间（秒）。鼠标进入手牌区后炉石会把整把牌抬起/
+# 展开，10 张满手牌时最左边那张位移最大；原来只等 0.1s，动画没结束就按下，
+# “1号位”会点到第二张。
+HAND_CLICK_SETTLE = 0.40
 
 
 def choose_card(card_index, card_num):
@@ -362,7 +521,7 @@ def choose_card(card_index, card_num):
     x = HAND_CARD_X[card_num][card_index]
 
     y = 1000
-    left_click(x, y)
+    left_click(x, y, settle=HAND_CLICK_SETTLE)
 
 
 DISCOVER_CARD_X = {
@@ -427,7 +586,8 @@ def drag_card_to_board_entity(card_index, card_num, entity_index, entity_num):
     mouse = Controller()
     mapping = _display_mapping()
     mouse.position = _to_screen(HAND_CARD_X[card_num][card_index], 1000, mapping)
-    rand_sleep(0.1)
+    # 和 choose_card 一样，等牌扇展开后再按下拖拽，避免抓错相邻的牌。
+    rand_sleep(0.1 + HAND_CLICK_SETTLE)
     mouse.press(Button.left)
     try:
         board_x = 960 - (entity_num - 1) * 70 + entity_index * 140

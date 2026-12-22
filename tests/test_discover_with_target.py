@@ -25,6 +25,7 @@ from src.game_state.recommendation_adapter import (
     RecommendationStateError, adapt_action,
 )
 from src.parser.recommendation_parser import RecommendationParser
+from src.recommendation_models import ActionKind
 
 
 class RecordingClicks:
@@ -203,6 +204,40 @@ class DiscoverWithTargetTests(unittest.TestCase):
         self.assertEqual(
             [("cancel",), ("hand", 0, 1), ("middle",),
              ("choice", 0, 2), ("oppo", 0, 1), ("cancel",)], events)
+
+    def test_stale_attack_with_named_general_choice_selects_option(self):
+        """线上实测：残留攻击行 + 「选择卡牌 / 恩佐斯的大军」空转 60 秒。
+
+        通用选择面板是模态的，必须按选项名点，不能把残留的攻击当成当前动作。
+        """
+        log = self.choice(cards=("BE_017t3", "BE_017t4",
+                                 "BE_017t5", "BE_017t6"))
+        state = self.state(log)
+        proposed = RecommendationParser().parse(SimpleNamespace(
+            frame_id="frame", confidence=.99, normalized_text=(
+                "打法参考A\n操作1号位随从攻击\n选择卡牌\n恩佐斯的大军")),
+            turn_number=3, log_revision=7)
+
+        self.assertEqual(ActionKind.CHOOSE_DISCOVER, proposed.action)
+        self.assertIsNone(proposed.source)
+        self.assertEqual("恩佐斯的大军", proposed.choice_name)
+
+        action = adapt_action(proposed, state).manual_action
+        self.assertEqual(2, action.choice_index)       # 0 基：第 3 项
+        self.assertEqual(4, action.choice_count)
+        events, _, _ = self.execute(action, state)
+        self.assertEqual([("choice", 2, 4)], events)
+
+    def test_named_choice_with_unknown_name_does_not_click(self):
+        """选项名对不上日志里的任何一张卡：拒绝重试，绝不猜一个选项。"""
+        state = self.state(self.choice())
+        proposed = RecommendationParser().parse(SimpleNamespace(
+            frame_id="frame", confidence=.99, normalized_text=(
+                "打法参考A\n操作1号位随从攻击\n选择卡牌\n不存在的选项")),
+            turn_number=3, log_revision=7)
+        with self.assertRaisesRegex(RecommendationStateError,
+                                    "discover_choice_name_unresolved"):
+            adapt_action(proposed, state)
 
     # ---------------------------------------------------------------- 边界
     def test_discover_without_target_keeps_old_behaviour(self):

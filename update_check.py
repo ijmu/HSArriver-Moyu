@@ -7,11 +7,8 @@
 
 * **导入不联网**：只有 `refresh()/refresh_async()/start_periodic()` 才会发请求；
 * **绝不阻塞界面**：浮窗每 350ms 调一次 `status()`，只读内存缓存；
-* **多源降级**：Release tag → raw version.py → jsDelivr；国内直连不通时走
-  gh-proxy；全部失败时保留上次成功缓存，并明确返回 ``unknown``/``remote_missing``，
-  **任何失败都不会被当成“已是最新”**；
-* **多仓取最新**：默认同时查 README 里公开的仓库和本机 pushDefault 的镜像仓，
-  取合法日期里最大的那个；可用环境变量 ``HS_UPDATE_REPO``（逗号分隔）覆盖。
+* 默认只对比摸鱼助手的发行标签，避免用上游源码日期误报。网络失败显示未知。
+* HS_UPDATE_REPO 可指定其他仓库，多个仓库用逗号分隔。
 
 缓存落盘在 ``log/update_cache.json``（`log/` 与 `*.json` 都被 .gitignore 忽略，
 不会混进仓库）。
@@ -37,12 +34,8 @@ CACHE_TTL = 6 * 3600
 #: 单个 HTTP 请求超时（秒）与整条降级链的总预算（秒）。
 REQUEST_TIMEOUT = 3.0
 TOTAL_BUDGET = 8.0
-#: 默认检查的仓库。第一个是 README/网页里展示的公开仓库，第二个是本机
-#: `git remote -v` 里的 mine（HSArriver-Turbo，pushDefault）。
-DEFAULT_REPOS = (
-    "magicstrangelzb/HearthstoneLegendArriver",
-    "Donald-Yip/HSArriver-Turbo",
-)
+DESKTOP_REPO = "tomoe1-1/HSArriver-Moyu"
+DEFAULT_REPOS = (DESKTOP_REPO,)
 
 _VERSION_RE = re.compile(r"VERSION\s*=\s*[\"']([^\"']+)[\"']")
 _DATE_RE = re.compile(r"^[vV]?(\d{4})[.\-]?(\d{2})[.\-]?(\d{2})$")
@@ -93,7 +86,12 @@ def configured_repos():
 
 # ---------------------------------------------------------------- 取数
 def _source_urls(repo):
-    """按“国内可达优先”的顺序给出 (来源名, URL, 解析方式)。"""
+    """桌面版以发行标签为准。自定义上游保留源码版本检查。"""
+    if repo.lower() == DESKTOP_REPO.lower():
+        return (
+            ("release", f"https://api.github.com/repos/{repo}/releases/latest", "release_json"),
+            ("releases-atom", f"https://github.com/{repo}/releases.atom", "atom"),
+        )
     return (
         ("jsdelivr", f"https://cdn.jsdelivr.net/gh/{repo}@main/version.py",
          "version_py"),
@@ -139,6 +137,11 @@ def _version_from_payload(kind, text):
     if kind == "version_py":
         match = _VERSION_RE.search(text or "")
         return parse_version(match.group(1)) if match else None
+    if kind == "atom":
+        for tag in re.findall(r'/releases/tag/([vV0-9.-]+)"', text or ""):
+            if parse_version(tag):
+                return parse_version(tag)
+        return None
     if kind == "release_json":
         try:
             payload = json.loads(text or "{}")
@@ -292,7 +295,8 @@ def refresh(force=False, fetch=None, now=None):
     record = _record()
     if record is not None and not force:
         try:
-            if now - float(record.get("fetched_at") or 0) < CACHE_TTL:
+            ttl = 300 if record.get("error") else CACHE_TTL
+            if now - float(record.get("fetched_at") or 0) < ttl:
                 return status()
         except (TypeError, ValueError):
             pass

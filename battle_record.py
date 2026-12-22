@@ -51,7 +51,9 @@ _TURN_RE = re.compile(r"回合\s*(\d+)\s*延时结束")
 # 阶段标题：web_ui 写的 "-----匹配阶段-----"（两边各若干短横线）。
 _PHASE_RE = re.compile(r"-{2,}\s*([^\s-]+?)阶段\s*-{2,}")
 # 重试诊断码："……继续重试：recommendation_changed"。
-_RETRY_RE = re.compile(r"重试[：:]\s*(.+?)\s*$")
+_RETRY_RE = re.compile(r"(?:重试|retry)[：:]\s*(.+?)\s*$")
+_DELAY_RE = re.compile(r"换牌重试[：:]\s*延时")
+_CODE_RE = re.compile(r"(?:^|[：:\s=])((?:[A-Za-z]+(?:Error|Exception):)?[a-z]+_[a-z0-9_]+(?:[:][^\s，。]*)?)")
 
 # 该行是不是「重试」类日志（换牌重试/暂不可执行继续重试/重新点击）。
 _RETRY_MARKERS = ("继续重试", "换牌重试", "重新点击", "retry:")
@@ -163,11 +165,14 @@ def classify(text: str, level: str = "INFO") -> dict:
     if m:
         return {"kind": "phase", "phase": m.group(1)}
 
-    if lvl == "ERROR" or "⚠️" in text or text.startswith("[ERROR") or "ERROR]" in text:
-        return {"kind": "error", "text": _strip_tags(text)}
-
-    if text.startswith("[WARN") or "WARN]" in text:
-        return {"kind": "warn", "text": _strip_tags(text)}
+    if _DELAY_RE.search(text):
+        return {"kind": "info", "text": text}
+    error = lvl == "ERROR" or "⚠️" in text or text.startswith("[ERROR") or "ERROR]" in text
+    if error or text.startswith("[WARN") or "WARN]" in text:
+        body = _strip_tags(text)
+        match = _CODE_RE.search(body)
+        return {"kind": "error" if error else "warn", "text": body,
+                "code": match.group(1) if match else ""}
 
     m = _TURN_RE.search(text)
     if m:
@@ -187,7 +192,8 @@ def classify(text: str, level: str = "INFO") -> dict:
         if marker in text:
             m = _RETRY_RE.search(text)
             reason = m.group(1) if m else _strip_tags(text)
-            return {"kind": "retry", "reason": reason}
+            return {"kind": "retry", "reason": reason, "code": reason,
+                    "mulligan_log": "换牌推荐暂不可执行" in text}
     return {"kind": "info", "text": text}
 
 
@@ -248,8 +254,7 @@ def build_blocks(records_list, phase: Optional[str] = None) -> list:
         last_ts = ts
 
         if kind == "phase":
-            if current is not None and (current["steps"] or current["events"]):
-                close_block()
+            close_block()
             current_phase = info["phase"]
             block = ensure_block(ts)
             block["phase"] = current_phase
@@ -300,7 +305,7 @@ def build_blocks(records_list, phase: Optional[str] = None) -> list:
             step["retries"] += 1
             reason = info.get("reason") or ""
             step["retry_reasons"][reason] = step["retry_reasons"].get(reason, 0) + 1
-            if reason:
+            if reason and not step["_error"]:
                 step["detail"] = reason
             _add_event(step, _clean_line(rec.get("text", "")))
             step["end_ts"] = ts
@@ -310,6 +315,9 @@ def build_blocks(records_list, phase: Optional[str] = None) -> list:
             block = ensure_block(ts)
             step = ensure_step(block, ts)
             step["_error"] = True
+            code = info.get("code")
+            if code and code not in step["error_codes"]:
+                step["error_codes"].append(code)
             detail = info.get("text") or _clean_line(rec.get("text", ""))
             if detail:
                 step["detail"] = detail
@@ -356,6 +364,7 @@ def _new_step(index, ts):
         "retry_reasons": OrderedDict(),
         "detail": "",
         "events": [],
+        "error_codes": [],
         "_error": False,
         "_has_exec": False,
         "_closed": False,
@@ -436,6 +445,7 @@ def block_to_obj(block: dict, partial: bool = False) -> dict:
                     for reason, count in step["retry_reasons"].items()
                 ],
                 "detail": step["detail"],
+                "error_codes": list(step["error_codes"]),
                 "events": list(step["events"]),
             }
         )
